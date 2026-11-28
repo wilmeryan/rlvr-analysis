@@ -1,0 +1,11 @@
+name: gpu_24gb
+nnodes: 1
+n_gpus_per_node: 1
+tensor_model_parallel_size: 1
+vllm_gpu_memory_utilization: 0.45
+ppo_micro_batch_size_per_gpu: 2
+log_prob_micro_batch_size_per_gpu: 4
+param_offload: false
+optimizer_offload: false
+gradient_checkpointing: true
+resume_mode: disable

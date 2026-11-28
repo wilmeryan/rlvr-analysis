@@ -1,0 +1,35 @@
+# Local secrets & live experiment scratchpad
+.env
+EXPERIMENTS.md
+
+# Runtime outputs, checkpoints, datasets & Hydra default dirs
+runs/
+artifacts/
+data/processed/
+outputs/
+multirun/
+wandb/
+
+# Large binary / data artifacts
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.parquet
+*.jsonl.gz
+*.tar.gz
+
+# Python / build / caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Notebooks & OS
+.ipynb_checkpoints/
+.DS_Store

@@ -1,0 +1,5 @@
+name: qwen3_0p6b_base
+hf_path: Qwen/Qwen3-0.6B-Base
+dtype: bfloat16
+max_prompt_tokens: 512
+max_response_tokens: 512

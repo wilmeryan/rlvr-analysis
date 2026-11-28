@@ -1,0 +1,5 @@
+name: qwen3_8b_base
+hf_path: Qwen/Qwen3-8B-Base
+dtype: bfloat16
+max_prompt_tokens: 1024
+max_response_tokens: 2048

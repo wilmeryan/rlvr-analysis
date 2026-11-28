@@ -1,0 +1,432 @@
+"""Unified Typer CLI for rlvr-analysis (composes with Hydra configs and verl)."""
+
+from __future__ import annotations
+
+import glob
+import os
+import shlex
+import subprocess
+import sys
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Annotated
+
+import typer
+import yaml
+
+app = typer.Typer(
+    name="rlvr",
+    help="rlvr-analysis CLI — Switch vs. Skill in RLVR (Hydra + verl + Vast.ai + W&B).",
+    no_args_is_help=True,
+)
+
+
+class TaskChoice(str, Enum):
+    all = "all"
+    math = "math"
+    kk = "kk"
+
+
+class RankChoice(str, Enum):
+    all = "all"
+    r1 = "1"
+    r32 = "32"
+
+
+class SyncMode(str, Enum):
+    push = "push"
+    pull = "pull"
+
+
+def _run_module(module: str, args: list[str]) -> None:
+    cmd = [sys.executable, "-m", module, *args]
+    typer.echo(f"$ {' '.join(shlex.quote(c) for c in cmd)}")
+    subprocess.run(cmd, check=True)
+
+
+@app.command()
+def train(
+    exp: Annotated[
+        str, typer.Option("--exp", "-e", help="Hydra preset in configs/exp/")
+    ] = "post1_kk_r32",
+    seed: Annotated[
+        int, typer.Option("--seed", "-s", help="Rollout/data seed (A_0 stays fixed)")
+    ] = 1,
+    infra: Annotated[
+        str, typer.Option("--infra", help="Infra config (h100_1gpu | h100_2gpu)")
+    ] = "h100_1gpu",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print resolved verl command without running")
+    ] = False,
+    override: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--override", "-o", help="Extra Hydra override (repeatable, e.g. -o algo.lr=1e-4)"
+        ),
+    ] = None,
+) -> None:
+    """Launch a single Dr. GRPO RL run via Hydra -> verl."""
+    args = [
+        f"+exp={exp}",
+        f"seed={seed}",
+        f"infra={infra}",
+        f"dry_run={'true' if dry_run else 'false'}",
+        *(override or []),
+    ]
+    _run_module("rlvr_analysis.train.launch_verl", args)
+
+
+@app.command()
+def sweep(
+    file: Annotated[
+        Path,
+        typer.Option("--file", "-f", help="Declarative sweep YAML manifest"),
+    ] = Path("experiments/post1_switch_vs_skill/sweep.yaml"),
+    phase: Annotated[
+        str, typer.Option("--phase", "-p", help="Phase key (killswitch | lr_sweep | matrix)")
+    ] = "killswitch",
+    infra: Annotated[
+        str, typer.Option("--infra", help="Infra config (h100_1gpu | h100_2gpu)")
+    ] = "h100_1gpu",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Dry-run every entry in the sweep phase")
+    ] = False,
+) -> None:
+    """Execute a resumable phase from experiments/<post>/sweep.yaml (skips DONE runs)."""
+    if not file.exists():
+        typer.echo(f"Sweep file not found: {file}", err=True)
+        raise typer.Exit(code=1)
+
+    cfg = yaml.safe_load(file.read_text(encoding="utf-8"))
+    runs = cfg.get(phase, [])
+    if not runs:
+        typer.echo(f"No runs found for phase '{phase}' in {file}", err=True)
+        raise typer.Exit(code=1)
+
+    for idx, entry in enumerate(runs, 1):
+        exp = entry["exp"]
+        seed = int(entry.get("seed", 1))
+        overrides = list(entry.get("overrides", []))
+
+        exp_name = f"{exp}_s{seed}"
+        for ov in overrides:
+            if ov.startswith("exp_name="):
+                exp_name = ov.split("=", 1)[1]
+
+        done_file = Path("runs") / exp_name / "DONE"
+        if done_file.exists() and not dry_run:
+            typer.echo(f"[{idx}/{len(runs)}] Skipping completed run: {exp_name}")
+            continue
+
+        typer.echo(f"\n[{idx}/{len(runs)}] Sweep entry: {exp_name}")
+        train(exp=exp, seed=seed, infra=infra, dry_run=dry_run, override=overrides)
+
+
+@app.command()
+def data(
+    task: Annotated[
+        TaskChoice, typer.Option("--task", "-t", help="Dataset to build")
+    ] = TaskChoice.all,
+    template: Annotated[
+        str, typer.Option("--template", help="Locked template (no_template | qwen_math | r1_think)")
+    ] = "qwen_math",
+    one_shot_n2: Annotated[
+        bool, typer.Option("--one-shot-n2", help="Prepend disjoint n=2 1-shot example to K&K")
+    ] = False,
+) -> None:
+    """Build deterministic verl Parquet datasets for MATH and/or K&K."""
+    if task in (TaskChoice.all, TaskChoice.math):
+        _run_module("rlvr_analysis.data.build_math", ["task=math", f"task.template={template}"])
+    if task in (TaskChoice.all, TaskChoice.kk):
+        _run_module(
+            "rlvr_analysis.data.build_kk",
+            [
+                "task=kk",
+                f"task.template={template}",
+                f"task.use_one_shot_n2={'true' if one_shot_n2 else 'false'}",
+            ],
+        )
+
+
+@app.command("init-lora")
+def init_lora(
+    rank: Annotated[
+        RankChoice, typer.Option("--rank", "-r", help="LoRA rank to initialize")
+    ] = RankChoice.all,
+) -> None:
+    """Create deterministic Step-0 A_0 PEFT adapters (explicitly excluding lm_head)."""
+    ranks = ["r1", "r32"] if rank == RankChoice.all else [f"r{rank.value}"]
+    for r_cfg in ranks:
+        _run_module("rlvr_analysis.train.init_lora", [f"lora={r_cfg}"])
+
+
+@app.command("step0-audit")
+def step0_audit(
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Run 10-minute Step-0 template audit on Qwen3-8B-Base and dump Gate 1 manual_check.md."""
+    _run_module("rlvr_analysis.eval.step0_audit", list(override or []))
+
+
+@app.command("sft-replay")
+def sft_replay(
+    source_run: Annotated[
+        str, typer.Option("--source-run", help="Source RL run dir name under runs/")
+    ] = "post1_kk_r32_s1",
+    rank: Annotated[
+        RankChoice, typer.Option("--rank", "-r", help="Target LoRA rank(s)")
+    ] = RankChoice.all,
+    mode: Annotated[
+        str, typer.Option("--mode", help="Replay mode (last_batch | chrono)")
+    ] = "last_batch",
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Run Day-4 / Post 2-3 Maximum-Likelihood SFT replay over archived RL rollouts."""
+    ranks = ["r32", "r1"] if rank == RankChoice.all else [f"r{rank.value}"]
+    for r_cfg in ranks:
+        _run_module(
+            "rlvr_analysis.train.run_sft_replay",
+            [
+                "+exp=post1_kk_sft_last",
+                f"lora={r_cfg}",
+                f"algo.source_run={source_run}",
+                f"algo.mode={mode}",
+                *(override or []),
+            ],
+        )
+
+
+@app.command("eval")
+def eval_ckpt(
+    task: Annotated[str, typer.Option("--task", "-t", help="Task to evaluate (math | kk)")] = "kk",
+    adapter: Annotated[
+        str | None, typer.Option("--adapter", "-a", help="PEFT adapter path (omit for Base)")
+    ] = None,
+    n_samples: Annotated[
+        int, typer.Option("--n-samples", "-n", help="Samples per prompt (1 or 16 for pass@16)")
+    ] = 1,
+    full_math500: Annotated[
+        bool, typer.Option("--full-math500", help="Evaluate full MATH-500 instead of val_200")
+    ] = False,
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Evaluate Base or any saved PEFT LoRA checkpoint with failure-mode tagging."""
+    args = [
+        f"task={task}",
+        f"eval.adapter_path={'null' if adapter is None else adapter}",
+        f"eval.n_samples={n_samples}",
+        f"eval.full_math500={'true' if full_math500 else 'false'}",
+        *(override or []),
+    ]
+    _run_module("rlvr_analysis.eval.eval_checkpoint", args)
+
+
+@app.command()
+def autopsy(
+    task: Annotated[str, typer.Option("--task", "-t", help="Task to analyze (math | kk)")] = "kk",
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Compute Base->RL flip tables, 3-way failure-mode transitions, and transcripts."""
+    _run_module("rlvr_analysis.autopsy.rollout_diff", [f"task={task}", *(override or [])])
+
+
+@app.command()
+def plots(
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Render Post 1 headline SVGs (Figs 1–4) from logged eval summaries & metrics."""
+    _run_module("rlvr_analysis.plots.post1_figures", list(override or []))
+
+
+@app.command()
+def sync(
+    mode: Annotated[SyncMode, typer.Option("--mode", "-m", help="push or pull")] = SyncMode.push,
+    subpath: Annotated[
+        str | None, typer.Option("--subpath", help="Optional subfolder under runs/")
+    ] = None,
+    repo: Annotated[
+        str | None, typer.Option("--repo", help="HF Hub dataset repo (defaults to HF_BACKUP_REPO)")
+    ] = None,
+) -> None:
+    """Push or pull PEFT milestone adapters, gzipped rollouts, and metrics via private HF Hub."""
+    if os.environ.get("HF_SYNC_ENABLED", "1") != "1":
+        typer.echo("[sync] HF_SYNC_ENABLED!=1; skipping.")
+        return
+
+    repo_id = repo or os.environ.get("HF_BACKUP_REPO", "")
+    if not repo_id:
+        typer.echo("[sync] HF_BACKUP_REPO not set; skipping.", err=True)
+        return
+
+    from huggingface_hub import HfApi, snapshot_download
+
+    api = HfApi()
+    ignore = ["**/latest/**", "**/optim*", "**/fsdp*", "*.tmp"]
+    if mode == SyncMode.push:
+        api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
+        targets = [Path(subpath)] if subpath else [Path("artifacts/init_adapters"), Path("runs")]
+        for folder in targets:
+            if folder.exists():
+                api.upload_folder(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    folder_path=str(folder),
+                    path_in_repo=str(folder),
+                    ignore_patterns=ignore,
+                )
+                typer.echo(f"[sync] Pushed {folder} -> hf://datasets/{repo_id}/{folder}")
+    else:
+        allow = [f"{subpath}/**"] if subpath else ["artifacts/**", "runs/**"]
+        snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=".", allow_patterns=allow)
+        typer.echo(f"[sync] Pulled {allow} from hf://datasets/{repo_id}")
+
+
+@app.command()
+def tmux(
+    name: Annotated[str, typer.Option("--name", "-n", help="tmux session name")],
+    cmd: Annotated[str, typer.Option("--cmd", "-c", help="Command to run inside detached tmux")],
+) -> None:
+    """Launch a long Vast.ai run inside a detached tmux session with tee'd log file."""
+    log_dir = Path("runs/_logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = log_dir / f"{name}_{ts}.log"
+
+    check = subprocess.run(["tmux", "has-session", "-t", name], capture_output=True)
+    if check.returncode == 0:
+        typer.echo(
+            f"ERROR: tmux session '{name}' already exists (tmux attach -t {name}).", err=True
+        )
+        raise typer.Exit(code=1)
+
+    wrapped = f"bash -lc 'set -o pipefail; {cmd} 2>&1 | tee {shlex.quote(str(log_file))}'"
+    subprocess.run(["tmux", "new-session", "-d", "-s", name, wrapped], check=True)
+    typer.echo(
+        f"Started tmux session '{name}'\n  Log:    {log_file}\n  Attach: tmux attach -t {name}"
+    )
+
+
+@app.command("nb-clean")
+def nb_clean(
+    pattern: Annotated[
+        str, typer.Option("--pattern", help="Glob for experiment notebooks")
+    ] = "experiments/**/notebooks/*.ipynb",
+) -> None:
+    """Strip cell outputs and execution counts from experiment notebooks before committing."""
+    import nbformat
+
+    paths = sorted(glob.glob(pattern, recursive=True))
+    for path in paths:
+        nb = nbformat.read(path, as_version=4)
+        for cell in nb.cells:
+            if cell.cell_type == "code":
+                cell["outputs"] = []
+                cell["execution_count"] = None
+        nbformat.write(nb, path)
+    typer.echo(f"Cleaned outputs from {len(paths)} notebook(s).")
+
+
+@app.command("smoke-test")
+def smoke_test(
+    infra: Annotated[
+        str, typer.Option("--infra", help="Infra config (gpu_24gb | h100_1gpu)")
+    ] = "gpu_24gb",
+    use_wandb: Annotated[
+        bool, typer.Option("--wandb/--no-wandb", help="Log smoke run to W&B")
+    ] = False,
+    run_sft: Annotated[
+        bool,
+        typer.Option("--sft/--no-sft", help="Also verify 1-epoch SFT replay on dumped rollouts"),
+    ] = True,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print resolved smoke commands without GPU execution")
+    ] = False,
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Run cheap ~3-min E2E pipeline smoke test (Qwen3-0.6B-Base, 3 verl steps, 24GB GPU).
+
+    Verifies: K&K parquet build -> Step-0 A_0 init -> verl Dr. GRPO + vLLM -> PEFT adapter_config
+    preservation -> gzipped rollout archive -> optional 1-epoch MLE SFT replay.
+    """
+    import json
+
+    base_args = [
+        "+exp=smoke_e2e",
+        f"infra={infra}",
+        f"logging.use_wandb={'true' if use_wandb else 'false'}",
+        *(override or []),
+    ]
+
+    if dry_run:
+        typer.echo("=== SMOKE TEST DRY RUN (Qwen3-0.6B-Base, 3 steps) ===")
+        _run_module("rlvr_analysis.train.launch_verl", [*base_args, "dry_run=true"])
+        return
+
+    typer.echo("[smoke-test 1/4] Building tiny K&K smoke dataset (64 train / 16 val)...")
+    _run_module("rlvr_analysis.data.build_kk", base_args)
+
+    typer.echo("[smoke-test 2/4] Initializing Step-0 A_0 PEFT adapter (Qwen3-0.6B-Base, r=4)...")
+    _run_module("rlvr_analysis.train.init_lora", base_args)
+
+    typer.echo("[smoke-test 3/4] Running 3-step verl Dr. GRPO + vLLM rollout...")
+    _run_module("rlvr_analysis.train.launch_verl", base_args)
+
+    typer.echo(
+        "[smoke-test 4/4] Verifying saved artifacts (A_0, adapter_config, rollouts_train)..."
+    )
+    run_dir = Path("runs/smoke_e2e_s1")
+    step0_cfg = json.loads((run_dir / "checkpoints/step_0/adapter_config.json").read_text())
+    step2_cfg = json.loads((run_dir / "checkpoints/step_2/adapter_config.json").read_text())
+    assert step0_cfg["r"] == 4 and step2_cfg["r"] == 4, (step0_cfg, step2_cfg)
+    assert step2_cfg["lora_alpha"] == 32, step2_cfg
+    assert "lm_head" not in step2_cfg.get("target_modules", []), step2_cfg
+    gz_files = list((run_dir / "rollouts_train").glob("*.jsonl.gz"))
+    assert gz_files, f"No gzipped training rollouts found under {run_dir / 'rollouts_train'}"
+    typer.echo(
+        f"  [OK] Verified step_0 & step_2 PEFT adapters + {len(gz_files)} gzipped rollout batch(es)."
+    )
+
+    if run_sft:
+        typer.echo("[smoke-test bonus] Running 1-epoch MLE SFT replay on dumped smoke batch...")
+        _run_module(
+            "rlvr_analysis.train.run_sft_replay",
+            [
+                "model=qwen3_0p6b_base",
+                "algo=sft_replay",
+                "lora=r32",
+                "lora.rank=4",
+                "lora.init_adapter_dir=artifacts/init_adapters/smoke_r4_seed42",
+                "algo.source_run=smoke_e2e_s1",
+                "algo.epochs=1",
+                "algo.batch_size=8",
+                "algo.micro_batch_size=2",
+                "algo.max_seq_len=1024",
+                "exp_name=smoke_e2e_sft_s1",
+                f"logging.use_wandb={'true' if use_wandb else 'false'}",
+            ],
+        )
+
+    typer.echo("SMOKE TEST PASSED! Pipeline is ready for H100 Step-0 audit & Kill Switch.")
+
+
+if __name__ == "__main__":
+    app()

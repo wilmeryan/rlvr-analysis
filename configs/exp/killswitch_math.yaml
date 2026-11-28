@@ -1,0 +1,15 @@
+# @package _global_
+defaults:
+  - override /task: math
+  - override /lora: r32
+  - override /algo: dr_grpo
+
+post: post1_killswitch
+exp_group: killswitch_math
+exp_name: killswitch_math_s${seed}
+
+task:
+  total_steps: 30
+  eval_freq: 15
+  save_freq: 10
+  milestone_steps: [0, 10, 30]

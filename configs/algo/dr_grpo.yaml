@@ -1,0 +1,25 @@
+# Unbiased Dr. GRPO invariants (see AGENTS.md & prereg_spec.md)
+name: dr_grpo
+adv_estimator: grpo
+norm_adv_by_std_in_grpo: false
+loss_agg_mode: seq-mean-token-sum-norm
+loss_scale_factor: ${model.max_response_tokens}
+use_kl_loss: false
+kl_loss_coef: 0.0
+ppo_epochs: 1
+clip_ratio: 0.2
+
+prompts_per_step: 32
+group_size: 8
+temperature: 1.0
+top_p: 1.0
+calculate_log_probs: true
+
+# Optimizer defaults (overridden per LoRA rank after LR sanity sweep)
+lr: ${lora.default_lr}
+adam_beta1: 0.9
+adam_beta2: 0.95
+weight_decay: 0.0
+grad_clip: 1.0
+warmup_steps: 10
+lr_scheduler: constant_with_warmup

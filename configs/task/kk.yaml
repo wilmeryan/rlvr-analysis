@@ -1,0 +1,20 @@
+name: kk
+data_source: kk
+template: qwen_math
+use_one_shot_n2: false     # Set true if Step-0 audit shows zero-shot K&K parse_fail > 15%
+train_file: data/processed/kk_train_16k.parquet
+val_file: data/processed/kk_val_200.parquet
+total_steps: 500
+eval_freq: 25
+save_freq: 25
+milestone_steps: [0, 10, 25, 50, 75, 100, 150, 200, 300, 400, 500]
+train_n_counts: [3, 4, 5, 6]
+train_per_n: 4000
+val_counts_by_n:
+  3: 50
+  4: 50
+  5: 25
+  6: 25
+  7: 50
+train_seed: 1000
+val_seed: 9000

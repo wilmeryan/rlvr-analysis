@@ -1,0 +1,34 @@
+defaults:
+  - model: qwen3_8b_base
+  - algo: dr_grpo
+  - task: kk
+  - lora: r32
+  - infra: h100_1gpu
+  - logging: wandb
+  - _self_
+
+post: post1
+seed: 1
+exp_group: ${post}_${task.name}_r${lora.rank}
+exp_name: ${exp_group}_s${seed}
+runs_root: runs
+artifacts_root: artifacts
+dry_run: false
+
+eval:
+  adapter_path: null
+  temperature: 0.6
+  top_p: 0.95
+  n_samples: 1
+  pass_k: 16
+  pass_k_temperature: 1.0
+  full_math500: false
+
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${runs_root}/${exp_name}/hydra
+  sweep:
+    dir: ${runs_root}/multirun/${now:%Y-%m-%d_%H-%M-%S}
+    subdir: ${exp_name}

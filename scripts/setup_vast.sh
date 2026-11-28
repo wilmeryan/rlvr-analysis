@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Bootstrap a Vast.ai 1x/2x H100-80GB container (recommended base image: official verl + vLLM CUDA image).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+if [[ -f .env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+fi
+
+# Route all heavy caches onto Vast.ai's large /workspace mount if available
+if [[ -d /workspace ]]; then
+  CACHE_ROOT="${CACHE_ROOT:-/workspace/.cache}"
+else
+  CACHE_ROOT="${CACHE_ROOT:-$HOME/.cache}"
+fi
+mkdir -p "$CACHE_ROOT"/{huggingface,torch,vllm,wandb,ray}
+
+export HF_HOME="$CACHE_ROOT/huggingface"
+export TORCH_HOME="$CACHE_ROOT/torch"
+export VLLM_CACHE_ROOT="$CACHE_ROOT/vllm"
+export WANDB_DIR="$CACHE_ROOT/wandb"
+export RAY_TMPDIR="$CACHE_ROOT/ray"
+
+# Persist cache env vars into ~/.bashrc for interactive & tmux shells
+if ! grep -q "rlvr-analysis cache exports" "$HOME/.bashrc" 2>/dev/null; then
+  cat >> "$HOME/.bashrc" <<EOF
+
+# rlvr-analysis cache exports
+export HF_HOME="$HF_HOME"
+export TORCH_HOME="$TORCH_HOME"
+export VLLM_CACHE_ROOT="$VLLM_CACHE_ROOT"
+export WANDB_DIR="$WANDB_DIR"
+export RAY_TMPDIR="$RAY_TMPDIR"
+EOF
+fi
+
+echo "=== GPU & Disk Health ==="
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+else
+  echo "WARNING: nvidia-smi not found (CPU-only machine?)."
+fi
+
+AVAIL_GB=$(df -BG "${CACHE_ROOT}" | awk 'NR==2 {gsub("G","",$4); print $4}')
+echo "Available disk at ${CACHE_ROOT}: ${AVAIL_GB} GB"
+if [[ "${AVAIL_GB}" -lt 120 ]]; then
+  echo "WARNING: <120 GB free disk. Recommend >=150 GB on Vast.ai for Qwen3-8B-Base + checkpoints."
+fi
+
+echo "=== Installing rlvr-analysis (editable) ==="
+pip install --no-build-isolation -e ".[dev]"
+
+echo "=== Verifying Core Runtime Imports ==="
+python3 - <<'PY'
+import importlib
+for pkg in ["hydra", "omegaconf", "math_verify", "wandb", "huggingface_hub"]:
+    importlib.import_module(pkg)
+    print(f"  [OK] {pkg}")
+for gpu_pkg in ["torch", "transformers", "peft", "vllm", "verl"]:
+    try:
+        m = importlib.import_module(gpu_pkg)
+        print(f"  [OK] {gpu_pkg} ({getattr(m, '__version__', 'installed')})")
+    except ImportError:
+        print(f"  [MISSING] {gpu_pkg} (expected inside official verl + vLLM Vast.ai Docker image)")
+PY
+
+echo "=== Non-Interactive Auth (W&B + HF Hub) ==="
+if [[ -n "${WANDB_API_KEY:-}" ]]; then
+  wandb login --relogin "$WANDB_API_KEY" >/dev/null
+  echo "  [OK] W&B logged in (project=${WANDB_PROJECT:-rlvr-analysis})"
+else
+  echo "  [WARN] WANDB_API_KEY not set in .env"
+fi
+
+if [[ -n "${HF_TOKEN:-}" ]]; then
+  huggingface-cli login --token "$HF_TOKEN" --add-to-git-credential >/dev/null 2>&1 || true
+  echo "  [OK] HF Hub token configured (backup repo=${HF_BACKUP_REPO:-unset})"
+else
+  echo "  [WARN] HF_TOKEN not set in .env"
+fi
+
+echo "Setup complete."

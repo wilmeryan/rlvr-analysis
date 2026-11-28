@@ -1,0 +1,44 @@
+# @package _global_
+# Cheap ~3-minute end-to-end GPU smoke test on any 24GB GPU (RTX 4090 / 3090 / L4 / A10G, ~$0.25/hr).
+# Exercises: K&K data -> Step-0 A_0 init -> 3-step verl Dr. GRPO -> gzip rollouts -> SFT replay.
+defaults:
+  - override /model: qwen3_0p6b_base
+  - override /infra: gpu_24gb
+  - override /task: kk
+  - override /lora: r32
+  - override /algo: dr_grpo
+
+post: smoke_test
+exp_group: smoke_e2e
+exp_name: smoke_e2e_s${seed}
+
+lora:
+  rank: 4
+  alpha: 32
+  init_adapter_dir: ${artifacts_root}/init_adapters/smoke_r4_seed${lora.init_seed}
+
+algo:
+  prompts_per_step: 8
+  group_size: 4
+  warmup_steps: 1
+  lr: 1e-4
+
+task:
+  train_file: data/processed/smoke_kk_train.parquet
+  val_file: data/processed/smoke_kk_val.parquet
+  total_steps: 3
+  eval_freq: 2
+  save_freq: 2
+  milestone_steps: [0, 2, 3]
+  train_n_counts: [2, 3]
+  train_per_n: 32
+  val_counts_by_n:
+    2: 8
+    3: 8
+    4: 0
+    5: 0
+    6: 0
+    7: 0
+
+logging:
+  hf_sync_enabled: 0

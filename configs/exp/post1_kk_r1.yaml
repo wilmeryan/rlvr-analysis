@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - override /task: kk
+  - override /lora: r1
+  - override /algo: dr_grpo
+
+post: post1
+exp_group: post1_kk_r1
+exp_name: post1_kk_r1_s${seed}

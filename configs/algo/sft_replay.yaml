@@ -1,0 +1,16 @@
+# Day-4 & Post 2/3 Maximum-Likelihood SFT Replay on archived RL rollouts (D_t)
+name: sft_replay
+source_run: post1_kk_r32_s1
+mode: last_batch          # last_batch | chrono
+start_step: null          # null -> last archived step for last_batch
+end_step: null
+epochs: 3
+batch_size: 32
+micro_batch_size: 4
+lr: ${lora.default_lr}
+adam_beta1: 0.9
+adam_beta2: 0.95
+weight_decay: 0.0
+grad_clip: 1.0
+max_seq_len: 3072
+filter_positive_only: false  # Sheng et al. MLE replay trains on ALL rollouts (right + wrong)

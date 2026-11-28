@@ -1,0 +1,10 @@
+use_wandb: true
+wandb_project: ${oc.env:WANDB_PROJECT,rlvr-analysis}
+wandb_entity: ${oc.env:WANDB_ENTITY,null}
+hf_backup_repo: ${oc.env:HF_BACKUP_REPO,null}
+hf_sync_enabled: ${oc.env:HF_SYNC_ENABLED,1}
+tags:
+  - ${post}
+  - ${task.name}
+  - r${lora.rank}
+  - seed${seed}
