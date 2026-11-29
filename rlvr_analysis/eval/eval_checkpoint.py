@@ -1,10 +1,10 @@
-"""Evaluate Base or any PEFT LoRA checkpoint on fixed 200-prompt val, MATH-500, or K&K stress sets.
+"""Evaluate Base or any PEFT LoRA checkpoint on fixed 200-prompt val, full test, or perturbed K&K sets.
 
 Supports:
 - Full unbiased `pass@{1,2,4,8,16,32,64}` curves (`<= n_samples`) from a single vLLM run.
 - Exact `prompt_token_ids` + `token_ids` saving on `sample_idx == 0` so Post 2 teacher-forced
   LoRA log-prob & activation probes never suffer BPE re-tokenization drift.
-- Optional `eval.val_file` (e.g. `kk_val_stress.parquet`), `eval.max_tokens` (e.g. 4096 truncation
+- Optional `eval.val_file` (e.g. `kk_val_perturbed.parquet`), `eval.max_tokens` (e.g. 4096 truncation
   check), and `eval.lora_mask` (`drop_attn`, `drop_mlp`, `drop_layers:L1-L2`, `keep_layers:L1-L2`)
   for zero-retraining surgical LoRA knockouts at full vLLM speed.
 """
@@ -20,6 +20,7 @@ import hydra
 import pandas as pd
 from omegaconf import DictConfig
 
+from rlvr_analysis.data.templates import stop_strings_for_template
 from rlvr_analysis.data.verifiers import compute_score
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
 from rlvr_analysis.eval.step0_audit import pass_at_k
@@ -50,8 +51,11 @@ def _resolve_eval_path(cfg: DictConfig) -> tuple[Path, str]:
         p = Path(str(custom_val))
         return p, f"_{p.stem}"
     task = str(cfg.task.name)
-    if task == "math" and bool(cfg.eval.full_math500):
-        return Path(cfg.task.full_val_file), "_math500"
+    if bool(cfg.eval.get("full_math500", False)) or bool(cfg.eval.get("full_test", False)):
+        full_file = cfg.task.get("full_val_file")
+        if full_file is not None and str(full_file).lower() != "none":
+            suffix = "_math500" if task == "math" else "_kk_full"
+            return Path(str(full_file)), suffix
     return Path(cfg.task.val_file), ""
 
 
@@ -103,6 +107,7 @@ def main(cfg: DictConfig) -> None:
 
         n_samples = int(cfg.eval.n_samples)
         k = min(int(cfg.eval.pass_k), n_samples) if n_samples > 1 else 1
+        stop_strs, include_stop = stop_strings_for_template(str(cfg.task.template))
         sp = SamplingParams(
             n=n_samples,
             temperature=float(
@@ -110,6 +115,8 @@ def main(cfg: DictConfig) -> None:
             ),
             top_p=1.0 if n_samples > 1 else float(cfg.eval.top_p),
             max_tokens=max_resp_tokens,
+            stop=stop_strs,
+            include_stop_str_in_output=include_stop,
         )
 
         outputs = llm.generate(prompts, sp, lora_request=lora_req)

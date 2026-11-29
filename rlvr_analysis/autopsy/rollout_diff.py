@@ -90,6 +90,8 @@ def main(cfg: DictConfig) -> None:
         if not rl_path.exists():
             continue
         diff = compute_flip_matrix(base_recs, load_eval_jsonl(rl_path))
+        if diff["n_prompts"] == 0:
+            continue
         summary[run_eval.name] = {
             "n_prompts": diff["n_prompts"],
             "flips": diff["flips"],

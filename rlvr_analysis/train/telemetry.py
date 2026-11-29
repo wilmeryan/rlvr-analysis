@@ -345,9 +345,9 @@ def _infer_difficulty(rec: dict[str, Any], prompt: str) -> str:
     extra = rec.get("extra_info")
     if isinstance(extra, dict) and extra.get("difficulty"):
         return str(extra["difficulty"])
-    m = _KK_N_RE.search(prompt)
-    if m:
-        n = int(m.group(1))
+    matches = _KK_N_RE.findall(prompt)
+    if matches:
+        n = int(matches[-1])
         return f"n={n}" if n <= 6 else f"n={n}_ood"
     return "unknown"
 

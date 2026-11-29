@@ -51,12 +51,14 @@ make tmux-cmd NAME=post1_matrix CMD="make matrix INFRA=h100_1gpu"
 make sft-replay RUN=post1_kk_r32_s1
 make sft-replay RUN=post1_math_r32_s1
 
-# 2. Multi-k pass@1..64, OOD n=8 + K&K-Iso stress set, and 4096-token truncation check
+# 2. Multi-k pass@1..64, official 600-puzzle test (3ppl..8ppl), perturbed K&K stress set, and 4096-token truncation check
 python3 -m rlvr_analysis.cli eval --task kk --n-samples 64
 python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --n-samples 64
 python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r1_s1/checkpoints/step_500 --n-samples 64
-python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --val-file data/processed/kk_val_stress.parquet
-python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r1_s1/checkpoints/step_500 --val-file data/processed/kk_val_stress.parquet
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --full-test
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r1_s1/checkpoints/step_500 --full-test
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --val-file data/processed/kk_val_perturbed.parquet
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r1_s1/checkpoints/step_500 --val-file data/processed/kk_val_perturbed.parquet
 python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --max-tokens 4096
 
 # 3. RL's Razor cross-task forgetting check (Online RL vs. MLE SFT Replay)

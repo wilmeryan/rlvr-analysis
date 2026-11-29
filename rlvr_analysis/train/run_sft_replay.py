@@ -17,14 +17,82 @@ from __future__ import annotations
 import contextlib
 import gzip
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any, cast
 
 import hydra
+import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 
 from rlvr_analysis.train.telemetry import append_lora_stats_if_missing
+
+_STRIPPED_CHATML_RE = re.compile(
+    r"^system\n(?P<sys>.*?)\nuser\n(?P<usr>.*)\nassistant\s*$",
+    flags=re.DOTALL,
+)
+
+
+def strip_chatml_special_tokens(text: str) -> str:
+    """Simulate `tokenizer.decode(..., skip_special_tokens=True)` on Qwen3 ChatML prompts."""
+    return text.replace("<|im_start|>", "").replace("<|im_end|>", "").replace("<|endoftext|>", "")
+
+
+def build_prompt_lookup(train_parquet_path: Path | None) -> dict[str, str]:
+    """Map stripped prompt strings back to exact `prompt_text` from the training Parquet."""
+    if train_parquet_path is None or not train_parquet_path.exists():
+        return {}
+    df = pd.read_parquet(train_parquet_path, columns=["prompt_text"])
+    lookup: dict[str, str] = {}
+    for p_txt in df["prompt_text"].tolist():
+        raw = str(p_txt)
+        lookup[strip_chatml_special_tokens(raw).strip()] = raw
+    return lookup
+
+
+def restore_prompt_special_tokens(
+    raw_prompt: str,
+    template: str = "qwen_math",
+    lookup: dict[str, str] | None = None,
+) -> str:
+    """Restore `<|im_start|>` / `<|im_end|>` stripped by `verl` `rollout_data_dir` dumps."""
+    if "<|im_start|>" in raw_prompt:
+        return raw_prompt
+    if lookup:
+        key = strip_chatml_special_tokens(raw_prompt).strip()
+        if key in lookup:
+            return lookup[key]
+    if template == "qwen_math":
+        m = _STRIPPED_CHATML_RE.match(raw_prompt.strip())
+        if m:
+            return (
+                f"<|im_start|>system\n{m.group('sys')}<|im_end|>\n"
+                f"<|im_start|>user\n{m.group('usr')}<|im_end|>\n"
+                "<|im_start|>assistant\n"
+            )
+    return raw_prompt
+
+
+def _clean_completion_trailing_eos(text: str) -> str:
+    out = text
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ("<|im_end|>", "<|endoftext|>"):
+            if out.endswith(suffix):
+                out = out[: -len(suffix)]
+                changed = True
+    return out
+
+
+def _resolve_completion_eos_id(tokenizer: Any, template: str) -> int:
+    if template == "qwen_math" and hasattr(tokenizer, "convert_tokens_to_ids"):
+        im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id != unk_id:
+            return im_end_id
+    return int(tokenizer.eos_token_id)
 
 
 def _parse_file_step(path: Path, fallback: int = 0) -> int:
@@ -40,6 +108,8 @@ def load_rollout_steps(
     end_step: int | None = None,
     filter_positive_only: bool = False,
     window_steps: int = 16,
+    template: str = "qwen_math",
+    prompt_lookup: dict[str, str] | None = None,
 ) -> list[tuple[int, list[dict]]]:
     """Load archived training rollouts grouped chronologically as `[(rl_step, records), ...]`."""
     files = sorted(
@@ -90,8 +160,17 @@ def load_rollout_steps(
                 prompt = rec.get("input", rec.get("prompt", ""))
                 completion = rec.get("output", rec.get("completion", ""))
                 if prompt and completion:
+                    restored_prompt = restore_prompt_special_tokens(
+                        str(prompt),
+                        template=template,
+                        lookup=prompt_lookup,
+                    )
                     batch_records.append(
-                        {"prompt": str(prompt), "completion": str(completion), "score": score}
+                        {
+                            "prompt": restored_prompt,
+                            "completion": _clean_completion_trailing_eos(str(completion)),
+                            "score": score,
+                        }
                     )
         if batch_records:
             step_batches.append((step, batch_records))
@@ -106,6 +185,8 @@ def load_rollout_records(
     end_step: int | None = None,
     filter_positive_only: bool = False,
     window_steps: int = 16,
+    template: str = "qwen_math",
+    prompt_lookup: dict[str, str] | None = None,
 ) -> list[dict]:
     """Load archived training rollouts as a flat list of `{prompt, completion, score}` dicts."""
     step_batches = load_rollout_steps(
@@ -115,19 +196,29 @@ def load_rollout_records(
         end_step=end_step,
         filter_positive_only=filter_positive_only,
         window_steps=window_steps,
+        template=template,
+        prompt_lookup=prompt_lookup,
     )
     return [rec for _, batch in step_batches for rec in batch]
 
 
-def _forward_microbatch_loss(model, chunk: list[dict], tokenizer, max_len: int):
+def _forward_microbatch_loss(
+    model,
+    chunk: list[dict],
+    tokenizer,
+    max_len: int,
+    completion_eos_id: int,
+):
     import torch
 
     input_ids_list, labels_list = [], []
     for rec in chunk:
         p_ids = tokenizer.encode(rec["prompt"], add_special_tokens=False)
         c_ids = [
-            *tokenizer.encode(rec["completion"], add_special_tokens=False),
-            tokenizer.eos_token_id,
+            *tokenizer.encode(
+                _clean_completion_trailing_eos(rec["completion"]), add_special_tokens=False
+            ),
+            completion_eos_id,
         ]
         full = (p_ids + c_ids)[:max_len]
         labels = ([-100] * len(p_ids) + c_ids)[:max_len]
@@ -155,6 +246,11 @@ def main(cfg: DictConfig) -> None:
 
     mode = str(cfg.algo.mode)
     window_steps = int(cfg.algo.get("window_steps", 16))
+    template = str(cfg.task.get("template", "qwen_math"))
+    train_file_cfg = cfg.task.get("train_file")
+    prompt_lookup = build_prompt_lookup(
+        Path(str(train_file_cfg)) if train_file_cfg is not None else None
+    )
     src_dir = Path(cfg.runs_root) / str(cfg.algo.source_run) / "rollouts_train"
     step_batches = load_rollout_steps(
         rollout_dir=src_dir,
@@ -163,6 +259,8 @@ def main(cfg: DictConfig) -> None:
         end_step=cfg.algo.end_step,
         filter_positive_only=bool(cfg.algo.filter_positive_only),
         window_steps=window_steps,
+        template=template,
+        prompt_lookup=prompt_lookup,
     )
     total_rollouts = sum(len(b) for _, b in step_batches)
     print(
@@ -185,6 +283,7 @@ def main(cfg: DictConfig) -> None:
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.hf_path)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
+    completion_eos_id = _resolve_completion_eos_id(tokenizer, template)
 
     base = AutoModelForCausalLM.from_pretrained(
         cfg.model.hf_path,
@@ -230,7 +329,7 @@ def main(cfg: DictConfig) -> None:
             running_loss = 0.0
             for idx in range(0, len(batch_records), micro_bs):
                 chunk = batch_records[idx : idx + micro_bs]
-                loss = _forward_microbatch_loss(model, chunk, tokenizer, max_len)
+                loss = _forward_microbatch_loss(model, chunk, tokenizer, max_len, completion_eos_id)
                 (loss / n_micro).backward()
                 running_loss += float(loss.detach().cpu())
 
@@ -267,7 +366,9 @@ def main(cfg: DictConfig) -> None:
                 running_loss = 0.0
                 for idx in range(0, len(macro_batch), micro_bs):
                     chunk = macro_batch[idx : idx + micro_bs]
-                    loss = _forward_microbatch_loss(model, chunk, tokenizer, max_len)
+                    loss = _forward_microbatch_loss(
+                        model, chunk, tokenizer, max_len, completion_eos_id
+                    )
                     (loss / n_micro).backward()
                     running_loss += float(loss.detach().cpu())
 

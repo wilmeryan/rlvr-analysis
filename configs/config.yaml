@@ -27,6 +27,7 @@ eval:
   pass_k: 16
   pass_k_temperature: 1.0
   full_math500: false
+  full_test: false
 
 hydra:
   job:

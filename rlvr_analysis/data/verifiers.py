@@ -34,20 +34,39 @@ def extract_last_boxed(text: str) -> str | None:
     return text[start : pos - 1].strip()
 
 
+_POST_TURN_MARKERS: tuple[str, ...] = ("<|im_end|>", "<|endoftext|>", "<|im_start|>")
+
+
+def _strip_post_turn_tokens(text: str) -> str:
+    """Truncate at the first special turn/EOS marker so post-turn Base hallucinations are ignored."""
+    cut = len(text)
+    for marker in _POST_TURN_MARKERS:
+        idx = text.find(marker)
+        if idx != -1 and idx < cut:
+            cut = idx
+    return text[:cut]
+
+
 def _extract_answer_region(text: str) -> str:
-    """Prefer content inside the last <answer>...</answer> tag if present."""
+    """Prefer content inside the last <answer>...</answer> tag (or trailing unclosed <answer>)."""
     matches = re.findall(r"<answer>(.*?)</answer>", text, flags=re.IGNORECASE | re.DOTALL)
     if matches:
         return matches[-1].strip()
+    open_matches = list(re.finditer(r"<answer>", text, flags=re.IGNORECASE))
+    if open_matches:
+        tail = text[open_matches[-1].end() :].strip()
+        if tail:
+            return tail
     return text
 
 
 def verify_math(solution_str: str, ground_truth: str) -> dict[str, Any]:
     """Verify a MATH completion with HuggingFace `math-verify` symbolic equivalence."""
-    region = _extract_answer_region(solution_str)
+    clean_str = _strip_post_turn_tokens(solution_str)
+    region = _extract_answer_region(clean_str)
     boxed = extract_last_boxed(region)
-    if boxed is None and region != solution_str:
-        boxed = extract_last_boxed(solution_str)
+    if boxed is None and region != clean_str:
+        boxed = extract_last_boxed(clean_str)
 
     parse_ok = boxed is not None and len(boxed) > 0
     if not parse_ok:
@@ -71,14 +90,25 @@ def verify_math(solution_str: str, ground_truth: str) -> dict[str, Any]:
     return {"score": 1.0 if is_correct else 0.0, "parse_ok": True, "extracted": boxed}
 
 
+# Official K-and-K/knights-and-knaves + K-and-K/perturbed-knights-and-knaves (Xie et al.) role pairs
 _KNOWN_ROLE_PAIRS: tuple[tuple[str, str], ...] = (
     ("knight", "knave"),
-    ("vexon", "lorg"),
+    ("altruist", "egoist"),
+    ("angel", "devil"),
+    ("hero", "villain"),
+    ("pioneer", "laggard"),
+    ("sage", "fool"),
+    ("saint", "sinner"),
 )
 
 
-def _infer_valid_roles(gt_norm: dict[str, str]) -> tuple[str, ...]:
+def _infer_valid_roles(
+    gt_norm: dict[str, str],
+    explicit_roles: list[str] | None = None,
+) -> tuple[str, ...]:
     roles = {v for v in gt_norm.values() if v}
+    if explicit_roles:
+        roles.update(r.strip().lower() for r in explicit_roles if r.strip())
     for r_true, r_false in _KNOWN_ROLE_PAIRS:
         if r_true in roles or r_false in roles:
             roles.add(r_true)
@@ -99,11 +129,12 @@ def _parse_kk_assignments(
     for name in names:
         escaped = re.escape(name)
         # Matches patterns like:
-        # "Alice is a knight", "Alice: knave", "Alice - vexon", "**Alice** is a **lorg**"
+        # "Alice is a knight", "Alice: knave", "**Alice:** hero", "Alice -> an altruist"
         pattern = re.compile(
-            rf"(?:\*\*|\b){escaped}(?:\*\*|\b)\s*"
-            rf"(?:is\s+(?:a\s+|an\s+)?|must\s+be\s+(?:a\s+|an\s+)?|[:=\-–—]\s*(?:a\s+|an\s+)?)"
-            rf"(?:\*\*)?({role_alt})(?:\*\*)?\b",
+            rf"\b{escaped}\b(?:\*\*)?\s*"
+            rf"(?:is\s+(?:a\s+|an\s+|the\s+)?|must\s+be\s+(?:a\s+|an\s+)?|"
+            rf"(?:->|→|[:=\-–—])\s*(?:\*\*)?\s*(?:a\s+|an\s+)?)"
+            rf"(?:\*\*)?\s*\b({role_alt})\b",
             flags=re.IGNORECASE,
         )
         matches = list(pattern.finditer(text))
@@ -112,25 +143,32 @@ def _parse_kk_assignments(
     return extracted
 
 
-def verify_kk(solution_str: str, ground_truth: str | dict[str, str]) -> dict[str, Any]:
-    """Verify a Knights & Knaves (or isomorphic K&K-Iso) completion against the unique SAT truth table.
+def verify_kk(solution_str: str, ground_truth: str | dict[str, Any]) -> dict[str, Any]:
+    """Verify a Knights & Knaves (or perturbed K&K) completion against the unique SAT truth table.
 
     Reward is 1.0 iff EVERY character in `ground_truth` is parsed and matches exactly.
     """
-    if isinstance(ground_truth, str):
-        gt_map: dict[str, str] = json.loads(ground_truth)
+    raw_gt: dict[str, Any] = (
+        json.loads(ground_truth) if isinstance(ground_truth, str) else dict(ground_truth)
+    )
+    explicit_roles: list[str] | None = None
+    if "assignments" in raw_gt and isinstance(raw_gt["assignments"], dict):
+        gt_map: dict[str, str] = dict(raw_gt["assignments"])
+        if isinstance(raw_gt.get("roles"), list):
+            explicit_roles = [str(r) for r in raw_gt["roles"]]
     else:
-        gt_map = dict(ground_truth)
+        gt_map = {str(k): str(v) for k, v in raw_gt.items()}
 
     gt_norm = {k: v.strip().lower() for k, v in gt_map.items()}
     names = list(gt_norm.keys())
-    valid_roles = _infer_valid_roles(gt_norm)
+    valid_roles = _infer_valid_roles(gt_norm, explicit_roles=explicit_roles)
 
     # Search priority: <answer>...</answer> -> last \boxed{...} -> tail after "Final Answer" -> full text
-    region = _extract_answer_region(solution_str)
+    clean_str = _strip_post_turn_tokens(solution_str)
+    region = _extract_answer_region(clean_str)
     boxed = extract_last_boxed(region)
     candidates: list[str] = []
-    if region != solution_str:
+    if region != clean_str:
         candidates.append(region)
     if boxed:
         candidates.append(boxed)
@@ -141,6 +179,8 @@ def verify_kk(solution_str: str, ground_truth: str | dict[str, str]) -> dict[str
     if final_ans_match:
         candidates.append(region[final_ans_match[-1].start() :])
     candidates.append(region)
+    if region != clean_str:
+        candidates.append(clean_str)
 
     parsed: dict[str, str] = {}
     for cand in candidates:

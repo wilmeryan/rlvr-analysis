@@ -13,26 +13,35 @@ VALID_TEMPLATES = ("no_template", "qwen_math", "r1_think")
 MATH_INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
 
 KK_INSTRUCTION = (
-    "A very special island is inhabited only by knights and knaves. "
-    "Knights always tell the truth, and knaves always lie. "
-    "Reason step by step, and give your final answer by stating for every person "
-    "whether they are a knight or a knave (e.g., `Alice is a knight. Bob is a knave.`)."
+    "Solve the logic puzzle carefully. Reason step by step, and conclude by stating "
+    "the exact role of every person mentioned in the puzzle "
+    "(for example: Final Answer: Alice is a knight. Bob is a knave.)."
 )
 
-# Disjoint n=2 format example (names Zoe, Liam are excluded from the n=3..7 generator pool)
+# Disjoint n=2 format example (names Zoe, Bram are absent from K-and-K and NAME_POOL)
 KK_ONE_SHOT_N2 = (
     "Example:\n"
-    "You meet 2 inhabitants: Zoe and Liam.\n"
-    '- Zoe said: "Liam is a knave."\n'
-    '- Liam said: "Zoe and Liam are of the same type."\n'
+    "A very special island is inhabited only by knights and knaves. "
+    "Knights always tell the truth, and knaves always lie. "
+    "You meet 2 inhabitants: Zoe, and Bram. "
+    'Zoe remarked, "Bram is a knave". '
+    'Bram stated, "Zoe and Bram are both knights or both knaves". '
+    "So who is a knight and who is a knave?\n"
     "Solution:\n"
-    "If Liam were a knight, his statement would be true, so Zoe would also be a knight. "
-    "Then Zoe's statement that Liam is a knave would be false, contradiction. "
-    "Therefore Liam is a knave. Then Zoe's statement is true, so Zoe is a knight. "
-    "Check Liam: Zoe (knight) and Liam (knave) are not the same type, so Liam's statement is false, consistent.\n"
-    "Final Answer: Zoe is a knight. Liam is a knave.\n\n"
+    "Suppose Bram is a knight. Then his statement is true, so Zoe and Bram have the same role, "
+    "meaning Zoe is also a knight. But Zoe said Bram is a knave, which would be false—a contradiction. "
+    "Therefore Bram is a knave. Since Bram lies, Zoe and Bram have different roles, so Zoe is a knight. "
+    "Zoe's statement that Bram is a knave is true, which is consistent.\n"
+    "Final Answer: Zoe is a knight. Bram is a knave.\n\n"
     "Now solve the following puzzle:\n"
 )
+
+
+def _validate_task_and_template(task: str, template: str) -> None:
+    if template not in VALID_TEMPLATES:
+        raise ValueError(f"Unknown template '{template}'. Expected one of {VALID_TEMPLATES}.")
+    if task not in ("math", "kk"):
+        raise ValueError(f"Unknown task '{task}'. Expected 'math' or 'kk'.")
 
 
 def render_prompt(
@@ -40,16 +49,9 @@ def render_prompt(
     task: str,
     template: str = "qwen_math",
     use_one_shot_n2: bool = False,
-) -> list[dict[str, str]] | str:
-    """Render a raw prompt string for Base model generation / verl parquet.
-
-    Returns a plain prompt string (for Base models without baked-in chat RL, we feed
-    raw token prompts consistently across vLLM and verl).
-    """
-    if template not in VALID_TEMPLATES:
-        raise ValueError(f"Unknown template '{template}'. Expected one of {VALID_TEMPLATES}.")
-    if task not in ("math", "kk"):
-        raise ValueError(f"Unknown task '{task}'. Expected 'math' or 'kk'.")
+) -> str:
+    """Render an exact raw prompt string for vLLM evaluation (`df["prompt_text"]`)."""
+    _validate_task_and_template(task, template)
 
     body = question.strip()
     if task == "kk" and use_one_shot_n2:
@@ -77,10 +79,59 @@ def render_prompt(
         )
     else:
         r1_sys = (
-            "A conversation between User and Assistant. The User asks a Knights and Knaves "
-            "logic puzzle, and the Assistant solves it. Knights always tell the truth and "
-            "knaves always lie. The Assistant first reasons inside <think>...</think> tags "
-            "and then states every person's identity inside <answer>...</answer> tags "
-            "(e.g., Alice is a knight. Bob is a knave.)."
+            "A conversation between User and Assistant. The User asks a logic puzzle, "
+            "and the Assistant solves it. The Assistant first reasons inside <think>...</think> tags "
+            "and then states the exact role of every person inside <answer>...</answer> tags "
+            "(for example: Alice is a knight. Bob is a knave.)."
         )
     return f"{r1_sys}\nUser: {body}\nAssistant: <think>"
+
+
+def build_prompt_messages(
+    question: str,
+    task: str,
+    template: str = "qwen_math",
+    use_one_shot_n2: bool = False,
+) -> list[dict[str, str]]:
+    """Build structured chat messages for `verl` `RLHFDataset` (`df["prompt"]`).
+
+    - For `qwen_math`, returns structured `system` + `user` messages so Qwen3's native
+      `apply_chat_template(..., add_generation_prompt=True)` renders the exact same token
+      sequence as `render_prompt(..., template="qwen_math")` without double ChatML wrapping.
+    - For `no_template` and `r1_think`, returns a single message containing `render_prompt(...)`,
+      paired with `prepare_verl_model_dir`'s passthrough `chat_template`.
+    """
+    _validate_task_and_template(task, template)
+
+    if template == "qwen_math":
+        body = question.strip()
+        if task == "kk" and use_one_shot_n2:
+            body = f"{KK_ONE_SHOT_N2}{body}"
+        instruction = MATH_INSTRUCTION if task == "math" else KK_INSTRUCTION
+        return [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": body},
+        ]
+
+    return [
+        {
+            "role": "user",
+            "content": render_prompt(
+                question,
+                task=task,
+                template=template,
+                use_one_shot_n2=use_one_shot_n2,
+            ),
+        }
+    ]
+
+
+def stop_strings_for_template(template: str) -> tuple[list[str], bool]:
+    """Return `(stop_strings, include_stop_str_in_output)` for Base-model vLLM generation."""
+    if template not in VALID_TEMPLATES:
+        raise ValueError(f"Unknown template '{template}'. Expected one of {VALID_TEMPLATES}.")
+    if template == "qwen_math":
+        return ["<|im_end|>", "<|endoftext|>", "<|im_start|>"], False
+    if template == "r1_think":
+        return ["</answer>", "<|im_end|>", "<|endoftext|>"], True
+    return ["<|endoftext|>", "<|im_end|>", "\nQuestion:"], False

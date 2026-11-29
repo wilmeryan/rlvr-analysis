@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import secrets
 import shlex
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
@@ -20,6 +22,106 @@ from rlvr_analysis.train.telemetry import (
     archive_and_prune_checkpoints,
     build_rollout_metrics_jsonl,
 )
+
+PASSTHROUGH_CHAT_TEMPLATE = "{{ messages[0]['content'] }}"
+
+
+def _find_special_token_id(tok_cfg: dict[str, Any], token_str: str) -> int | None:
+    decoder = tok_cfg.get("added_tokens_decoder", {})
+    if isinstance(decoder, dict):
+        for tid_str, meta in decoder.items():
+            if isinstance(meta, dict) and meta.get("content") == token_str:
+                try:
+                    return int(tid_str)
+                except ValueError:
+                    continue
+    return None
+
+
+def prepare_verl_model_dir(
+    hf_path: str | Path,
+    template: str,
+    view_root: Path,
+) -> Path:
+    """Create a zero-copy symlink model directory with Base-model EOS & template alignment for verl.
+
+    1. Sets `eos_token_id` in `generation_config.json` to include `<|im_end|>` (`151645`) alongside
+       `<|endoftext|>` (`151643`), matching `Qwen/Qwen3-8B` so `Qwen3-*-Base` terminates at turn end
+       during vLLM rollouts instead of hallucinating extra `<|im_start|>user` turns up to `2048`.
+    2. For raw templates (`no_template`, `r1_think`), sets a verbatim passthrough `chat_template` in
+       `tokenizer_config.json` so `verl`'s `RLHFDataset.apply_chat_template` never wraps ChatML tags
+       around raw prompts.
+    """
+    candidate = Path(hf_path)
+    if candidate.is_dir():
+        src_dir = candidate.resolve()
+    else:
+        from huggingface_hub import snapshot_download
+
+        src_dir = Path(snapshot_download(repo_id=str(hf_path))).resolve()
+
+    slug = str(hf_path).strip("/").replace("/", "__")
+    view_dir = (view_root / f"{slug}__{template}").resolve()
+    view_dir.mkdir(parents=True, exist_ok=True)
+
+    patched_names = {"generation_config.json", "tokenizer_config.json"}
+    for item in src_dir.iterdir():
+        if item.name in patched_names:
+            continue
+        dst = view_dir / item.name
+        target = item.resolve()
+        if dst.is_symlink() and dst.resolve() == target:
+            continue
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        dst.symlink_to(target)
+
+    tok_src = src_dir / "tokenizer_config.json"
+    tok_cfg: dict[str, Any] = (
+        json.loads(tok_src.read_text(encoding="utf-8")) if tok_src.exists() else {}
+    )
+    if template in ("no_template", "r1_think"):
+        tok_cfg["chat_template"] = PASSTHROUGH_CHAT_TEMPLATE
+    tok_dst = view_dir / "tokenizer_config.json"
+    if tok_dst.is_symlink():
+        tok_dst.unlink()
+    if tok_cfg or tok_src.exists():
+        tok_dst.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
+
+    cfg_src = src_dir / "config.json"
+    model_cfg: dict[str, Any] = (
+        json.loads(cfg_src.read_text(encoding="utf-8")) if cfg_src.exists() else {}
+    )
+    gen_src = src_dir / "generation_config.json"
+    gen_cfg: dict[str, Any] = (
+        json.loads(gen_src.read_text(encoding="utf-8")) if gen_src.exists() else {}
+    )
+
+    im_end_id = _find_special_token_id(tok_cfg, "<|im_end|>")
+    eot_id = _find_special_token_id(tok_cfg, "<|endoftext|>")
+    raw_existing = gen_cfg.get("eos_token_id", model_cfg.get("eos_token_id"))
+    existing_ids: list[int] = []
+    if isinstance(raw_existing, int):
+        existing_ids.append(raw_existing)
+    elif isinstance(raw_existing, list):
+        existing_ids.extend(int(x) for x in raw_existing if isinstance(x, int))
+
+    eos_ids: list[int] = []
+    for tid in [im_end_id, *existing_ids, eot_id]:
+        if tid is not None and tid not in eos_ids:
+            eos_ids.append(tid)
+    if eos_ids:
+        gen_cfg["eos_token_id"] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
+
+    gen_dst = view_dir / "generation_config.json"
+    if gen_dst.is_symlink():
+        gen_dst.unlink()
+    if gen_cfg or gen_src.exists():
+        gen_dst.write_text(json.dumps(gen_cfg, indent=2) + "\n", encoding="utf-8")
+
+    return view_dir
 
 
 def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
@@ -56,7 +158,11 @@ def get_or_create_wandb_id(run_dir: Path) -> str:
     return run_id
 
 
-def build_verl_command(cfg: DictConfig, run_dir: Path) -> tuple[list[str], dict[str, str]]:
+def build_verl_command(
+    cfg: DictConfig,
+    run_dir: Path,
+    model_path_override: str | Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
     """Translate resolved Hydra config into exact `python -m verl.trainer.main_ppo` CLI args + env."""
     assert_dr_grpo_invariants(cfg)
 
@@ -64,6 +170,9 @@ def build_verl_command(cfg: DictConfig, run_dir: Path) -> tuple[list[str], dict[
     ckpt_dir = run_dir / "checkpoints"
     rollout_train_dir = run_dir / "rollouts_train"
     rollout_eval_dir = run_dir / "rollouts_eval"
+    effective_model_path = (
+        str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
+    )
 
     # Strictly on-policy: 1 optimizer update per rollout batch
     # ppo_mini_batch_size equals train_batch_size (prompts_per_step)
@@ -85,7 +194,7 @@ def build_verl_command(cfg: DictConfig, run_dir: Path) -> tuple[list[str], dict[
         "data.truncation=error",
         f"data.seed={cfg.seed}",
         # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False)
-        f"actor_rollout_ref.model.path={cfg.model.hf_path}",
+        f"actor_rollout_ref.model.path={effective_model_path}",
         f"actor_rollout_ref.model.lora_rank={cfg.lora.rank}",
         f"actor_rollout_ref.model.lora_alpha={cfg.lora.alpha}",
         f"actor_rollout_ref.model.target_modules={target_modules_str}",
@@ -245,14 +354,21 @@ def _run_with_tee_and_watcher(
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
     run_dir = Path(cfg.runs_root) / str(cfg.exp_name)
-    cmd, env_updates = build_verl_command(cfg, run_dir)
 
     if bool(cfg.dry_run):
+        cmd, env_updates = build_verl_command(cfg, run_dir)
         print("=== DRY RUN (verl command) ===")
         for k, v in env_updates.items():
             print(f"export {k}={shlex.quote(v)}")
         print(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
         return
+
+    view_dir = prepare_verl_model_dir(
+        hf_path=str(cfg.model.hf_path),
+        template=str(cfg.task.template),
+        view_root=Path(cfg.artifacts_root) / "model_views",
+    )
+    cmd, env_updates = build_verl_command(cfg, run_dir, model_path_override=view_dir)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config_resolved.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))

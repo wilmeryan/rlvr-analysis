@@ -16,22 +16,22 @@ lr_sweep:
   # 60-step 3-point LR sanity checks separately for r=32 and r=1 on K&K
   - exp: post1_kk_r32
     seed: 1
-    overrides: ["task.total_steps=60", "algo.lr=3e-5", "exp_name=lr_kk_r32_3e5", "exp_group=post1_lr_sweep_r32"]
+    overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=3e-5", "exp_name=lr_kk_r32_3e5", "exp_group=post1_lr_sweep_r32"]
   - exp: post1_kk_r32
     seed: 1
-    overrides: ["task.total_steps=60", "algo.lr=1e-4", "exp_name=lr_kk_r32_1e4", "exp_group=post1_lr_sweep_r32"]
+    overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=1e-4", "exp_name=lr_kk_r32_1e4", "exp_group=post1_lr_sweep_r32"]
   - exp: post1_kk_r32
     seed: 1
-    overrides: ["task.total_steps=60", "algo.lr=3e-4", "exp_name=lr_kk_r32_3e4", "exp_group=post1_lr_sweep_r32"]
+    overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=3e-4", "exp_name=lr_kk_r32_3e4", "exp_group=post1_lr_sweep_r32"]
   - exp: post1_kk_r1
     seed: 1
-    overrides: ["task.total_steps=60", "algo.lr=1e-5", "exp_name=lr_kk_r1_1e5", "exp_group=post1_lr_sweep_r1"]
+    overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=1e-5", "exp_name=lr_kk_r1_1e5", "exp_group=post1_lr_sweep_r1"]
   - exp: post1_kk_r1
     seed: 1
-    overrides: ["task.total_steps=60", "algo.lr=3e-5", "exp_name=lr_kk_r1_3e5", "exp_group=post1_lr_sweep_r1"]
+    overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=3e-5", "exp_name=lr_kk_r1_3e5", "exp_group=post1_lr_sweep_r1"]
   - exp: post1_kk_r1
     seed: 1
-    overrides: ["task.total_steps=60", "algo.lr=1e-4", "exp_name=lr_kk_r1_1e4", "exp_group=post1_lr_sweep_r1"]
+    overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=1e-4", "exp_name=lr_kk_r1_1e4", "exp_group=post1_lr_sweep_r1"]
 
 matrix:
   # Core 2x2 x 2 seeds (identical Step-0 A_0 across seeds; only rollout/data seed varies)

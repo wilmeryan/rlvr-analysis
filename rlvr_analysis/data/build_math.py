@@ -12,7 +12,7 @@ import hydra
 import pandas as pd
 from omegaconf import DictConfig
 
-from rlvr_analysis.data.templates import render_prompt
+from rlvr_analysis.data.templates import build_prompt_messages, render_prompt
 from rlvr_analysis.data.verifiers import extract_last_boxed
 
 
@@ -44,11 +44,12 @@ def format_math_rows(
         level = rec.get("level", "Level 3")
         bucket = level_to_bucket(level)
         rendered = render_prompt(problem, task="math", template=template)
+        messages = build_prompt_messages(problem, task="math", template=template)
 
         rows.append(
             {
                 "data_source": "math",
-                "prompt": [{"role": "user", "content": rendered}],
+                "prompt": messages,
                 "prompt_text": rendered,
                 "ability": "math",
                 "reward_model": {

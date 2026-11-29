@@ -220,10 +220,18 @@ def eval_ckpt(
     full_math500: Annotated[
         bool, typer.Option("--full-math500", help="Evaluate full MATH-500 instead of val_200")
     ] = False,
+    full_test: Annotated[
+        bool,
+        typer.Option(
+            "--full-test",
+            help="Evaluate full official test set (MATH-500 or K&K 600-puzzle 3ppl..8ppl)",
+        ),
+    ] = False,
     val_file: Annotated[
         str | None,
         typer.Option(
-            "--val-file", help="Custom parquet path (e.g. data/processed/kk_val_stress.parquet)"
+            "--val-file",
+            help="Custom parquet path (e.g. data/processed/kk_val_perturbed.parquet)",
         ),
     ] = None,
     max_tokens: Annotated[
@@ -253,6 +261,7 @@ def eval_ckpt(
         f"eval.max_tokens={'null' if max_tokens is None else max_tokens}",
         f"eval.n_samples={n_samples}",
         f"eval.full_math500={'true' if full_math500 else 'false'}",
+        f"eval.full_test={'true' if full_test else 'false'}",
         *(override or []),
     ]
     _run_module("rlvr_analysis.eval.eval_checkpoint", args)
@@ -331,7 +340,14 @@ def sync(
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
-    ignore = ["**/latest/**", "**/global_step_*/**", "**/optim*", "**/fsdp*", "*.tmp"]
+    ignore = [
+        "**/latest/**",
+        "**/global_step_*/**",
+        "**/model_views/**",
+        "**/optim*",
+        "**/fsdp*",
+        "*.tmp",
+    ]
     if mode == SyncMode.push:
         api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
         targets = [Path(subpath)] if subpath else [Path("artifacts/init_adapters"), Path("runs")]
@@ -346,7 +362,7 @@ def sync(
                 )
                 typer.echo(f"[sync] Pushed {folder} -> hf://datasets/{repo_id}/{folder}")
     else:
-        allow = [f"{subpath}/**"] if subpath else ["artifacts/**", "runs/**"]
+        allow = [f"{subpath}/**"] if subpath else ["artifacts/init_adapters/**", "runs/**"]
         snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=".", allow_patterns=allow)
         typer.echo(f"[sync] Pulled {allow} from hf://datasets/{repo_id}")
 
@@ -467,6 +483,7 @@ def smoke_test(
             [
                 "model=qwen3_0p6b_base",
                 "algo=sft_replay",
+                "task.train_file=data/processed/smoke_kk_train.parquet",
                 "lora=r32",
                 "lora.rank=4",
                 "lora.init_adapter_dir=artifacts/init_adapters/smoke_r4_seed42",

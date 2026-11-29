@@ -105,7 +105,7 @@ def test_compute_score_verl_signature() -> None:
 # ---------------------------------------------------------------------------
 def test_kk_generator_unique_sat_and_disjoint_names() -> None:
     assert "Zoe" not in NAME_POOL
-    assert "Liam" not in NAME_POOL
+    assert "Bram" not in NAME_POOL
     rng = random.Random(123)
     for n in (3, 4, 5, 6, 7):
         puzzle = generate_unique_puzzle(n, rng)
@@ -352,39 +352,190 @@ def test_smoke_e2e_preset_and_cli_dry_run(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. OOD n=8 + Isomorphic Nonce-Role K&K-Iso, Multi-k Curves & Telemetry
+# 6. Official K-and-K Splits, Train-Eval ChatML Parity, EOS & SFT Restoration
 # ---------------------------------------------------------------------------
-def test_kk_n8_and_isomorphic_nonce_roles() -> None:
+def test_official_kk_and_perturbed_kk_formatting_and_grading() -> None:
+    from rlvr_analysis.data.build_kk import extract_hf_kk_solution, format_hf_kk_rows
+
     rng = random.Random(2026)
     p8 = generate_unique_puzzle(8, rng)
     assert p8["n_people"] == 8
     assert len(p8["solution"]) == 8
 
-    iso_df, iso_sigs = build_kk_split(
-        counts_by_n={6: 2, 7: 2},
-        seed=9200,
+    # Official K-and-K flip_role row (where knight_knave maps 'knight' -> 'knave' and 'knave' -> 'knight')
+    flip_rec = {
+        "quiz": (
+            "A very special island is inhabited only by knaves and knights. "
+            "Knaves always tell the truth, and knights always lie. "
+            "You meet 2 inhabitants: Zoey, and Oliver."
+        ),
+        "names": ["Zoey", "Oliver"],
+        "knight_knave": {"knight": "knave", "knave": "knight"},
+        "solution": [False, True],
+        "index": 0,
+    }
+    assert extract_hf_kk_solution(flip_rec) == {"Zoey": "knight", "Oliver": "knave"}
+    flip_df = format_hf_kk_rows(
+        [flip_rec],
         template="qwen_math",
-        use_one_shot_n2=True,  # Must auto-disable knight/knave 1-shot for nonce roles
-        split="stress",
-        role_pair=("vexon", "lorg"),
+        use_one_shot_n2=True,  # Must auto-disable knight/knave 1-shot when roles are flipped
+        split="perturbed",
+        perturbation="flip_role",
     )
-    assert len(iso_df) == 4
-    assert len(iso_sigs) == 4
-    assert set(iso_df["extra_info"].apply(lambda x: x["difficulty"])) == {"n=6_iso", "n=7_iso"}
-    first_prompt = iso_df.iloc[0]["prompt_text"]
-    assert "vexon" in first_prompt
-    assert "lorg" in first_prompt
-    assert "Zoe" not in first_prompt
+    assert flip_df.iloc[0]["extra_info"]["difficulty"] == "n=2_flip_role"
+    assert "Bram" not in flip_df.iloc[0]["prompt_text"]
+    assert "Example:" not in flip_df.iloc[0]["prompt_text"]
 
-    # Verify custom-role grading (even when all inhabitants share one role!)
-    gt_all_true = {"Alice": "vexon", "Bob": "vexon"}
-    ok = verify_kk("Therefore: Alice is a vexon, Bob: vexon.", gt_all_true)
+    # Official perturbed-knights-and-knaves random_pair roles (even when all inhabitants share one role)
+    gt_all_altruist = {"Alice": "altruist", "Bob": "altruist"}
+    ok = verify_kk("Conclusion: **Alice:** an altruist, Bob -> altruist.", gt_all_altruist)
     assert ok["score"] == 1.0
     assert ok["parse_ok"] is True
 
-    wrong = verify_kk("Therefore: Alice is a vexon, Bob is a lorg.", gt_all_true)
+    wrong = verify_kk("Conclusion: Alice is an altruist, Bob is an egoist.", gt_all_altruist)
     assert wrong["score"] == 0.0
     assert wrong["parse_ok"] is True
+
+
+def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
+    from rlvr_analysis.data.build_math import format_math_rows
+    from rlvr_analysis.data.templates import build_prompt_messages, stop_strings_for_template
+
+    for task in ("math", "kk"):
+        msgs = build_prompt_messages("Test puzzle?", task=task, template="qwen_math")
+        assert len(msgs) == 2
+        assert msgs[0]["role"] == "system"
+        assert msgs[1]["role"] == "user"
+        rendered_chatml = (
+            f"<|im_start|>{msgs[0]['role']}\n{msgs[0]['content']}<|im_end|>\n"
+            f"<|im_start|>{msgs[1]['role']}\n{msgs[1]['content']}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+        assert rendered_chatml == render_prompt("Test puzzle?", task=task, template="qwen_math")
+
+    mdf = format_math_rows(
+        [{"problem": "Compute 3+4.", "answer": "7", "level": "Level 1"}],
+        template="qwen_math",
+        split="val_200",
+    )
+    assert len(mdf.iloc[0]["prompt"]) == 2
+    assert "<|im_start|>" not in mdf.iloc[0]["prompt"][1]["content"]
+
+    qwen_stops, qwen_incl = stop_strings_for_template("qwen_math")
+    assert "<|im_end|>" in qwen_stops
+    assert qwen_incl is False
+    r1_stops, r1_incl = stop_strings_for_template("r1_think")
+    assert "</answer>" in r1_stops
+    assert r1_incl is True
+
+    # Base model multi-turn hallucination after <|im_end|> must NEVER overwrite true answer
+    hallucinated_math = (
+        "Step 1: 3+4=7. \\boxed{7}<|im_end|>\n"
+        "<|im_start|>user\nWhat is 10+10?<|im_end|>\n"
+        "<|im_start|>assistant\n\\boxed{20}"
+    )
+    res_m = verify_math(hallucinated_math, "7")
+    assert res_m["score"] == 1.0
+    assert res_m["extracted"] == "7"
+
+    hallucinated_kk = (
+        "Alice is a knight. Bob is a knave.<|im_end|>\n"
+        "<|im_start|>user\nAnother puzzle...<|im_end|>\n"
+        "<|im_start|>assistant\nAlice is a knave. Bob is a knight."
+    )
+    res_k = verify_kk(hallucinated_kk, {"Alice": "knight", "Bob": "knave"})
+    assert res_k["score"] == 1.0
+    assert res_k["parse_ok"] is True
+
+    unclosed_r1 = "Thinking...</think><answer>Alice is a pioneer. Bob is a laggard."
+    res_r1 = verify_kk(unclosed_r1, {"Alice": "pioneer", "Bob": "laggard"})
+    assert res_r1["score"] == 1.0
+
+
+def test_prepare_verl_model_dir_eos_and_passthrough_template(tmp_path: Path) -> None:
+    from rlvr_analysis.train.launch_verl import PASSTHROUGH_CHAT_TEMPLATE, prepare_verl_model_dir
+
+    mock_src = tmp_path / "mock_qwen3_base"
+    mock_src.mkdir()
+    (mock_src / "model.safetensors").write_bytes(b"fake_weights")
+    (mock_src / "config.json").write_text(json.dumps({"eos_token_id": 151643}))
+    (mock_src / "generation_config.json").write_text(json.dumps({"eos_token_id": 151643}))
+    orig_tok_cfg = {
+        "chat_template": "ORIGINAL_CHATML_TEMPLATE",
+        "added_tokens_decoder": {
+            "151643": {"content": "<|endoftext|>", "special": True},
+            "151644": {"content": "<|im_start|>", "special": True},
+            "151645": {"content": "<|im_end|>", "special": True},
+        },
+    }
+    (mock_src / "tokenizer_config.json").write_text(json.dumps(orig_tok_cfg))
+
+    view_qwen = prepare_verl_model_dir(mock_src, "qwen_math", tmp_path / "views")
+    assert (view_qwen / "model.safetensors").is_symlink()
+    gen_qwen = json.loads((view_qwen / "generation_config.json").read_text())
+    tok_qwen = json.loads((view_qwen / "tokenizer_config.json").read_text())
+    assert gen_qwen["eos_token_id"] == [151645, 151643]
+    assert tok_qwen["chat_template"] == "ORIGINAL_CHATML_TEMPLATE"
+    # Source cache directory must remain untouched
+    assert json.loads((mock_src / "generation_config.json").read_text())["eos_token_id"] == 151643
+
+    view_r1 = prepare_verl_model_dir(mock_src, "r1_think", tmp_path / "views")
+    tok_r1 = json.loads((view_r1 / "tokenizer_config.json").read_text())
+    assert tok_r1["chat_template"] == PASSTHROUGH_CHAT_TEMPLATE
+
+
+def test_sft_replay_restores_stripped_chatml_prompts_and_eos(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from rlvr_analysis.train.run_sft_replay import (
+        _resolve_completion_eos_id,
+        build_prompt_lookup,
+        strip_chatml_special_tokens,
+    )
+    from rlvr_analysis.train.telemetry import _infer_difficulty
+
+    full_prompt = render_prompt(
+        "You meet 5 inhabitants: A, B, C, D, and E.", task="kk", template="qwen_math"
+    )
+    stripped_prompt = strip_chatml_special_tokens(full_prompt)
+    assert "<|im_start|>" not in stripped_prompt
+
+    pq_path = tmp_path / "train.parquet"
+    pd.DataFrame([{"prompt_text": full_prompt}]).to_parquet(pq_path, index=False)
+    lookup = build_prompt_lookup(pq_path)
+
+    rdir = tmp_path / "rollouts_train"
+    rdir.mkdir()
+    (rdir / "1.jsonl").write_text(
+        json.dumps({"input": stripped_prompt, "output": "Final Answer!<|im_end|>", "score": 1.0})
+        + "\n"
+    )
+    # Test both exact Parquet lookup and fallback regex restoration
+    recs_lookup = load_rollout_records(rdir, template="qwen_math", prompt_lookup=lookup)
+    recs_regex = load_rollout_records(rdir, template="qwen_math", prompt_lookup=None)
+    assert recs_lookup[0]["prompt"] == full_prompt
+    assert recs_regex[0]["prompt"] == full_prompt
+    assert recs_lookup[0]["completion"] == "Final Answer!"
+
+    class _DummyTok:
+        eos_token_id = 151643
+        unk_token_id = None
+
+        @staticmethod
+        def convert_tokens_to_ids(tok: str) -> int:
+            return 151645 if tok == "<|im_end|>" else -1
+
+    assert _resolve_completion_eos_id(_DummyTok(), "qwen_math") == 151645
+    assert _resolve_completion_eos_id(_DummyTok(), "no_template") == 151643
+
+    # Ensure 1-shot n=2 prefix never shadows the actual puzzle n in telemetry._infer_difficulty
+    one_shot_prompt = render_prompt(
+        "A very special island... You meet 5 inhabitants: A, B, C, D, and E.",
+        task="kk",
+        template="qwen_math",
+        use_one_shot_n2=True,
+    )
+    assert _infer_difficulty({}, one_shot_prompt) == "n=5"
 
 
 def test_pass_at_k_curve_and_numeric_sft_window(tmp_path: Path) -> None:

@@ -6,7 +6,7 @@
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
 
-Reproducible RLVR training, evaluation, and rollout-autopsy codebase studying **Switch vs. Skill in RLVR**—contrasting unbiased Dr. GRPO (`r=1` vs. `r=32` PEFT LoRA, `Qwen3-8B-Base` BF16, `verl` + vLLM) across high-prior `MATH` and procedural `Knights & Knaves` SAT deduction (`n=3..6` ID + `n=7,8` & isomorphic OOD), alongside windowed MLE SFT replay and per-module LoRA geometry telemetry.
+Reproducible RLVR training, evaluation, and rollout-autopsy codebase studying **Switch vs. Skill in RLVR**—contrasting unbiased Dr. GRPO (`r=1` vs. `r=32` PEFT LoRA, `Qwen3-8B-Base` BF16, `verl` + vLLM) across high-prior `MATH` and official `Knights & Knaves` SAT deduction (`K-and-K/knights-and-knaves` `n=3..6` ID + `n=7,8` & `perturbed-knights-and-knaves` OOD), alongside windowed MLE SFT replay and per-module LoRA geometry telemetry.
 
 ## Quickstart
 

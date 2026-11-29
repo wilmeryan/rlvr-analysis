@@ -15,7 +15,7 @@ import hydra
 import pandas as pd
 from omegaconf import DictConfig
 
-from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt
+from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt, stop_strings_for_template
 from rlvr_analysis.data.verifiers import compute_score
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
 
@@ -27,20 +27,23 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
+def _df_to_audit_items(df: pd.DataFrame) -> list[dict]:
+    return [
+        {
+            "prompt_id": row["extra_info"]["prompt_id"],
+            "question": row["extra_info"]["question"],
+            "difficulty": row["extra_info"]["difficulty"],
+            "ground_truth": row["reward_model"]["ground_truth"],
+        }
+        for _, row in df.iterrows()
+    ]
+
+
 def _load_eval_questions(task: str) -> list[dict]:
     if task == "math":
         path = Path("data/processed/math_val_200.parquet")
         if path.exists():
-            df = pd.read_parquet(path)
-            return [
-                {
-                    "prompt_id": row["extra_info"]["prompt_id"],
-                    "question": row["extra_info"]["question"],
-                    "difficulty": row["extra_info"]["difficulty"],
-                    "ground_truth": row["reward_model"]["ground_truth"],
-                }
-                for _, row in df.iterrows()
-            ]
+            return _df_to_audit_items(pd.read_parquet(path))
         from datasets import load_dataset
 
         from rlvr_analysis.data.build_math import level_to_bucket, stratify_math_500
@@ -60,25 +63,42 @@ def _load_eval_questions(task: str) -> list[dict]:
             for i, r in enumerate(sampled)
         ]
 
-    # K&K (200 core val prompts n=3..7 for Gate 1 + 25 OOD n=8 saturation audit prompts)
-    from rlvr_analysis.data.build_kk import build_kk_split
+    # Official K-and-K/knights-and-knaves (200 core val prompts n=3..7 + 25 OOD n=8 saturation check)
+    kk_val_path = Path("data/processed/kk_val_200.parquet")
+    kk_full_path = Path("data/processed/kk_test_full.parquet")
+    if kk_val_path.exists():
+        items = _df_to_audit_items(pd.read_parquet(kk_val_path))
+        if kk_full_path.exists():
+            full_df = pd.read_parquet(kk_full_path)
+            n8_df = full_df[full_df["extra_info"].apply(lambda x: x.get("difficulty") == "n=8_ood")]
+            items.extend(_df_to_audit_items(n8_df.head(25)))
+        return items
 
-    df, _ = build_kk_split(
-        counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25},
-        seed=9000,
-        template="no_template",
-        use_one_shot_n2=False,
-        split="val",
+    from rlvr_analysis.data.build_kk import (
+        build_kk_split,
+        format_hf_kk_rows,
+        sample_hf_kk_by_n,
     )
-    return [
-        {
-            "prompt_id": row["extra_info"]["prompt_id"],
-            "question": row["extra_info"]["question"],
-            "difficulty": row["extra_info"]["difficulty"],
-            "ground_truth": row["reward_model"]["ground_truth"],
-        }
-        for _, row in df.iterrows()
-    ]
+
+    try:
+        from datasets import load_dataset
+
+        test_ds = load_dataset("K-and-K/knights-and-knaves", "test")
+        recs = sample_hf_kk_by_n(
+            test_ds,
+            counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25},
+            seed=9000,
+        )
+        df = format_hf_kk_rows(recs, template="no_template", use_one_shot_n2=False, split="audit")
+    except Exception:
+        df, _ = build_kk_split(
+            counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25},
+            seed=9000,
+            template="no_template",
+            use_one_shot_n2=False,
+            split="audit",
+        )
+    return _df_to_audit_items(df)
 
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
@@ -97,19 +117,6 @@ def main(cfg: DictConfig) -> None:
         max_model_len=int(cfg.model.max_prompt_tokens) + int(cfg.model.max_response_tokens),
     )
 
-    sp_p1 = SamplingParams(
-        n=1,
-        temperature=0.6,
-        top_p=0.95,
-        max_tokens=int(cfg.model.max_response_tokens),
-    )
-    sp_p8 = SamplingParams(
-        n=8,
-        temperature=1.0,
-        top_p=1.0,
-        max_tokens=int(cfg.model.max_response_tokens),
-    )
-
     summary_rows: list[dict] = []
     manual_md = ["# Gate 1 Manual Verifier Audit (15 Rollouts / Task)\n"]
 
@@ -123,6 +130,23 @@ def main(cfg: DictConfig) -> None:
         best_rollouts: list[dict] = []
 
         for template, one_shot in variants:
+            stop_strs, include_stop = stop_strings_for_template(template)
+            sp_p1 = SamplingParams(
+                n=1,
+                temperature=0.6,
+                top_p=0.95,
+                max_tokens=int(cfg.model.max_response_tokens),
+                stop=stop_strs,
+                include_stop_str_in_output=include_stop,
+            )
+            sp_p8 = SamplingParams(
+                n=8,
+                temperature=1.0,
+                top_p=1.0,
+                max_tokens=int(cfg.model.max_response_tokens),
+                stop=stop_strs,
+                include_stop_str_in_output=include_stop,
+            )
             prompts = [
                 render_prompt(
                     it["question"], task=task, template=template, use_one_shot_n2=one_shot
