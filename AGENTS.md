@@ -47,8 +47,9 @@ This repository houses the reusable RLVR training, evaluation, rollout-autopsy, 
 ## Standard Verification Commands
 
 ```bash
+make sync                                  # uv sync --extra dev
 make test                                  # Fast CPU tests (verifiers, SAT, Hydra, verl dry-run)
-make lint                                  # ruff check + ruff format --check
+make lint                                  # ruff check + ruff format --check + ty check
 make train EXP=killswitch_kk DRY_RUN=1     # Inspect exact resolved verl command
 make nb-clean                              # Strip outputs from notebooks before git commit
 ```

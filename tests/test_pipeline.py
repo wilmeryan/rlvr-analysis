@@ -104,7 +104,8 @@ def test_compute_score_verl_signature() -> None:
 # 2. Procedural K&K SAT Uniqueness, Zero Overlap, and MATH Stratification
 # ---------------------------------------------------------------------------
 def test_kk_generator_unique_sat_and_disjoint_names() -> None:
-    assert "Zoe" not in NAME_POOL and "Liam" not in NAME_POOL
+    assert "Zoe" not in NAME_POOL
+    assert "Liam" not in NAME_POOL
     rng = random.Random(123)
     for n in (3, 4, 5, 6, 7):
         puzzle = generate_unique_puzzle(n, rng)
@@ -151,7 +152,8 @@ def test_math_stratification_and_templates() -> None:
         p = render_prompt("What is 2+2?", task="math", template=tpl)
         assert "What is 2+2?" in p
         pk = render_prompt("Puzzle text", task="kk", template=tpl, use_one_shot_n2=True)
-        assert "Zoe" in pk and "Puzzle text" in pk
+        assert "Zoe" in pk
+        assert "Puzzle text" in pk
 
 
 # ---------------------------------------------------------------------------
@@ -239,14 +241,15 @@ def test_invariant_guard_rejects_bad_configs() -> None:
         assert_dr_grpo_invariants(bad_lm)
     with pytest.raises(ValueError, match="loss_scale_factor"):
         assert_dr_grpo_invariants(bad_scale)
-    with pytest.raises(ValueError, match="lora.merge"):
+    with pytest.raises(ValueError, match=r"lora\.merge"):
         assert_dr_grpo_invariants(bad_merge)
 
 
 def test_wandb_id_persistence_and_rollout_archive_roundtrip(tmp_path: Path) -> None:
     id1 = get_or_create_wandb_id(tmp_path)
     id2 = get_or_create_wandb_id(tmp_path)
-    assert id1 == id2 and len(id1) == 8
+    assert id1 == id2
+    assert len(id1) == 8
 
     rdir = tmp_path / "rollouts_train"
     rdir.mkdir()
@@ -263,7 +266,8 @@ def test_wandb_id_persistence_and_rollout_archive_roundtrip(tmp_path: Path) -> N
 
     # Unfiltered last-batch MLE replay loads the last file
     recs = load_rollout_records(rdir, mode="last_batch", filter_positive_only=False)
-    assert len(recs) == 1 and recs[0]["completion"] == "A2!"
+    assert len(recs) == 1
+    assert recs[0]["completion"] == "A2!"
 
     # Chronological replay loads both right and wrong rollouts
     all_recs = load_rollout_records(rdir, mode="chrono", filter_positive_only=False)

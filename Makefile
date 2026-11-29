@@ -1,5 +1,9 @@
 SHELL := /bin/bash
-PYTHON ?= python3
+UV ?= uv
+HAS_UV := $(shell command -v $(UV) 2>/dev/null)
+PYTHON ?= $(if $(HAS_UV),$(UV) run python,python3)
+RUFF ?= $(if $(HAS_UV),$(UV) run ruff,ruff)
+TY ?= $(if $(HAS_UV),$(UV) run ty,ty)
 RLVR ?= $(PYTHON) -m rlvr_analysis.cli
 
 # Load .env automatically if present
@@ -21,29 +25,36 @@ SWEEP ?= experiments/post1_switch_vs_skill/sweep.yaml
 NAME ?= rlvr_job
 CMD ?=
 
-.PHONY: help setup test test-gpu lint format nb-clean smoke-test data init-lora step0-audit \
-        train killswitch lr-sweep matrix sft-replay eval autopsy plots \
+.PHONY: help sync setup test test-gpu lint typecheck format nb-clean smoke-test data init-lora \
+        step0-audit train killswitch lr-sweep matrix sft-replay eval autopsy plots \
         sync-up sync-down tmux-cmd
 
 help:
 	@$(RLVR) --help
 
+sync:
+	$(UV) sync --extra dev
+
 setup:
 	bash scripts/setup_vast.sh
 
 test:
-	$(PYTHON) -m pytest tests/test_pipeline.py -m "not gpu" -v
+	$(PYTHON) -m pytest -m "not gpu" -v
 
 test-gpu:
-	$(PYTHON) -m pytest tests/test_pipeline.py -m "gpu" -v
+	$(PYTHON) -m pytest -m "gpu" -v
 
 lint:
-	ruff check rlvr_analysis tests
-	ruff format --check rlvr_analysis tests
+	$(RUFF) check rlvr_analysis tests
+	$(RUFF) format --check rlvr_analysis tests
+	$(TY) check
+
+typecheck:
+	$(TY) check
 
 format:
-	ruff check --fix rlvr_analysis tests
-	ruff format rlvr_analysis tests
+	$(RUFF) check --fix rlvr_analysis tests
+	$(RUFF) format rlvr_analysis tests
 
 nb-clean:
 	$(RLVR) nb-clean

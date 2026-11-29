@@ -13,9 +13,9 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 import hydra
 import pandas as pd
@@ -60,6 +60,48 @@ def _role_word(is_knight: bool) -> str:
     return "knight" if is_knight else "knave"
 
 
+def _make_unary(a: int, claim_a: bool) -> StatementFn:
+    def _eval(assign: tuple[bool, ...]) -> bool:
+        return assign[a] == claim_a
+
+    return _eval
+
+
+def _make_and(a: int, b: int, claim_a: bool, claim_b: bool) -> StatementFn:
+    def _eval(assign: tuple[bool, ...]) -> bool:
+        return assign[a] == claim_a and assign[b] == claim_b
+
+    return _eval
+
+
+def _make_or(a: int, b: int, claim_a: bool, claim_b: bool) -> StatementFn:
+    def _eval(assign: tuple[bool, ...]) -> bool:
+        return assign[a] == claim_a or assign[b] == claim_b
+
+    return _eval
+
+
+def _make_implies(a: int, b: int, claim_a: bool, claim_b: bool) -> StatementFn:
+    def _eval(assign: tuple[bool, ...]) -> bool:
+        return (assign[a] != claim_a) or (assign[b] == claim_b)
+
+    return _eval
+
+
+def _make_iff(a: int, b: int) -> StatementFn:
+    def _eval(assign: tuple[bool, ...]) -> bool:
+        return assign[a] == assign[b]
+
+    return _eval
+
+
+def _make_xor(a: int, b: int) -> StatementFn:
+    def _eval(assign: tuple[bool, ...]) -> bool:
+        return assign[a] != assign[b]
+
+    return _eval
+
+
 def _sample_statement(
     rng: random.Random,
     names: list[str],
@@ -77,7 +119,7 @@ def _sample_statement(
         if kind == "unary":
             a = rng.choice(others)
             claim_a = rng.choice([True, False])
-            fn = lambda assign, a=a, ca=claim_a: assign[a] == ca  # noqa: E731
+            fn = _make_unary(a, claim_a)
             if fn(truth) == target_val:
                 return Statement(f"{names[a]} is a {_role_word(claim_a)}.", fn)
         else:
@@ -90,34 +132,28 @@ def _sample_statement(
             claim_b = rng.choice([True, False])
 
             if kind == "and":
-                fn = lambda assign, a=a, b=b, ca=claim_a, cb=claim_b: (  # noqa: E731
-                    assign[a] == ca and assign[b] == cb
-                )
+                fn = _make_and(a, b, claim_a, claim_b)
                 text = (
                     f"{names[a]} is a {_role_word(claim_a)} and "
                     f"{names[b]} is a {_role_word(claim_b)}."
                 )
             elif kind == "or":
-                fn = lambda assign, a=a, b=b, ca=claim_a, cb=claim_b: (  # noqa: E731
-                    assign[a] == ca or assign[b] == cb
-                )
+                fn = _make_or(a, b, claim_a, claim_b)
                 text = (
                     f"Either {names[a]} is a {_role_word(claim_a)} or "
                     f"{names[b]} is a {_role_word(claim_b)} (or both)."
                 )
             elif kind == "implies":
-                fn = lambda assign, a=a, b=b, ca=claim_a, cb=claim_b: (  # noqa: E731
-                    (not (assign[a] == ca)) or (assign[b] == cb)
-                )
+                fn = _make_implies(a, b, claim_a, claim_b)
                 text = (
                     f"If {names[a]} is a {_role_word(claim_a)}, then "
                     f"{names[b]} is a {_role_word(claim_b)}."
                 )
             elif kind == "iff":
-                fn = lambda assign, a=a, b=b: assign[a] == assign[b]  # noqa: E731
+                fn = _make_iff(a, b)
                 text = f"{names[a]} and {names[b]} are of the same type."
             else:  # xor
-                fn = lambda assign, a=a, b=b: assign[a] != assign[b]  # noqa: E731
+                fn = _make_xor(a, b)
                 text = f"{names[a]} and {names[b]} are of different types."
 
             if fn(truth) == target_val:
@@ -126,7 +162,7 @@ def _sample_statement(
     # Guaranteed fallback unary statement
     a = rng.choice(others)
     claim_a = truth[a] if target_val else (not truth[a])
-    fn = lambda assign, a=a, ca=claim_a: assign[a] == ca  # noqa: E731
+    fn = _make_unary(a, claim_a)
     return Statement(f"{names[a]} is a {_role_word(claim_a)}.", fn)
 
 

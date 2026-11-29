@@ -396,7 +396,8 @@ def smoke_test(
     run_dir = Path("runs/smoke_e2e_s1")
     step0_cfg = json.loads((run_dir / "checkpoints/step_0/adapter_config.json").read_text())
     step2_cfg = json.loads((run_dir / "checkpoints/step_2/adapter_config.json").read_text())
-    assert step0_cfg["r"] == 4 and step2_cfg["r"] == 4, (step0_cfg, step2_cfg)
+    assert step0_cfg["r"] == 4, step0_cfg
+    assert step2_cfg["r"] == 4, step2_cfg
     assert step2_cfg["lora_alpha"] == 32, step2_cfg
     assert "lm_head" not in step2_cfg.get("target_modules", []), step2_cfg
     gz_files = list((run_dir / "rollouts_train").glob("*.jsonl.gz"))
