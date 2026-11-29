@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import tempfile
 from collections import defaultdict
@@ -24,7 +25,11 @@ from rlvr_analysis.data.templates import stop_strings_for_template
 from rlvr_analysis.data.verifiers import compute_score
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
 from rlvr_analysis.eval.step0_audit import pass_at_k
-from rlvr_analysis.train.telemetry import create_masked_lora_adapter
+from rlvr_analysis.train.telemetry import (
+    create_masked_lora_adapter,
+    log_eval_table_to_wandb,
+    sample_eval_rollout_table_rows,
+)
 
 logger = get_logger(__name__)
 
@@ -223,6 +228,22 @@ def main(cfg: DictConfig) -> None:
             fh.write(json.dumps(r) + "\n")
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     logger.info("Eval summary:\n%s", json.dumps(summary, indent=2))
+
+    if bool(cfg.logging.get("use_wandb", False)) and bool(cfg.eval.get("log_wandb_table", True)):
+        settings = EnvSettings()
+        max_tbl_rows = int(cfg.eval.get("wandb_table_samples", 24))
+        tbl_rows = sample_eval_rollout_table_rows(rows_out, max_rows=max_tbl_rows)
+        scalar_metrics = {f"eval/{b}": v for b, v in summary["accuracy_by_bucket"].items()}
+        with contextlib.suppress(Exception):
+            log_eval_table_to_wandb(
+                tbl_rows,
+                project=settings.resolve_wandb_project(cfg.logging.get("wandb_project")),
+                entity=settings.resolve_wandb_entity(cfg.logging.get("wandb_entity")),
+                name=out_dir.name,
+                group=f"{cfg.post}_eval_{task}",
+                tags=[*[str(t) for t in cfg.logging.tags], "eval_checkpoint"],
+                summary_metrics=scalar_metrics,
+            )
 
 
 if __name__ == "__main__":

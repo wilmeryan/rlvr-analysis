@@ -552,3 +552,159 @@ def create_masked_lora_adapter(
     shutil.copy2(src_adapter_dir / "adapter_config.json", dst_adapter_dir / "adapter_config.json")
     save_safetensors_numpy(out_tensors, dst_adapter_dir / "adapter_model.safetensors", dtype="BF16")
     return {"kept_modules": kept, "zeroed_modules": zeroed}
+
+
+EVAL_TABLE_COLUMNS: tuple[str, ...] = (
+    "step",
+    "prompt_id",
+    "difficulty",
+    "score",
+    "parse_ok",
+    "failure_mode",
+    "completion_len",
+    "completion_preview",
+)
+
+
+def sample_eval_rollout_table_rows(
+    records: list[dict[str, Any]],
+    max_rows: int = 24,
+    step: int | None = None,
+    preview_chars: int = 1600,
+) -> list[list[Any]]:
+    """Build stratified W&B Table rows balancing `(difficulty, pass/fail)` across distinct prompts."""
+    if max_rows <= 0 or not records:
+        return []
+
+    buckets: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        if int(rec.get("sample_idx", 0)) != 0:
+            continue
+        prompt = str(rec.get("input", rec.get("prompt", "")))
+        diff = _infer_difficulty(rec, prompt)
+        score = float(rec.get("reward", rec.get("score", 0.0)))
+        rec_copy = dict(rec)
+        rec_copy.setdefault("_fallback_id", f"item_{idx:04d}")
+        rec_copy["_resolved_diff"] = diff
+        rec_copy["_resolved_score"] = score
+        buckets[(diff, int(score >= 0.5))].append(rec_copy)
+
+    selected: list[dict[str, Any]] = []
+    bucket_keys = sorted(buckets.keys())
+    round_idx = 0
+    while len(selected) < max_rows and bucket_keys:
+        progressed = False
+        for bkey in bucket_keys:
+            items = buckets[bkey]
+            if round_idx < len(items):
+                selected.append(items[round_idx])
+                progressed = True
+                if len(selected) >= max_rows:
+                    break
+        if not progressed:
+            break
+        round_idx += 1
+
+    rows: list[list[Any]] = []
+    for rec in selected:
+        completion = str(rec.get("completion", rec.get("output", "")))
+        row_step = step if step is not None else int(rec.get("step", 0))
+        tok_len = int(rec.get("completion_len") or max(1, len(completion.encode("utf-8")) // 4))
+        rows.append(
+            [
+                row_step,
+                str(rec.get("prompt_id", rec["_fallback_id"])),
+                str(rec["_resolved_diff"]),
+                round(float(rec["_resolved_score"]), 4),
+                bool(rec.get("parse_ok", True)),
+                str(
+                    rec.get("failure_mode", "correct" if rec["_resolved_score"] >= 0.5 else "wrong")
+                ),
+                tok_len,
+                completion[:preview_chars],
+            ]
+        )
+    return rows
+
+
+def collect_verl_eval_table_rows(
+    rollouts_eval_dir: Path,
+    milestone_steps: set[int] | None = None,
+    per_step_rows: int = 8,
+) -> list[list[Any]]:
+    """Sample stratified eval rollouts across `verl`'s `rollouts_eval/*.jsonl` milestone dumps."""
+    if not rollouts_eval_dir.exists():
+        return []
+
+    def _step_of(p: Path) -> int:
+        digits = "".join(ch for ch in p.stem if ch.isdigit())
+        return int(digits) if digits else -1
+
+    files = sorted(rollouts_eval_dir.glob("*.jsonl"), key=lambda p: (_step_of(p), p.name))
+    if not files:
+        return []
+
+    out_rows: list[list[Any]] = []
+    for idx, path in enumerate(files):
+        f_step = _step_of(path)
+        if (
+            milestone_steps
+            and f_step >= 0
+            and f_step not in milestone_steps
+            and idx not in (0, len(files) - 1)
+        ):
+            continue
+        recs: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    with contextlib.suppress(Exception):
+                        recs.append(json.loads(line))
+        out_rows.extend(
+            sample_eval_rollout_table_rows(
+                recs, max_rows=per_step_rows, step=(f_step if f_step >= 0 else idx)
+            )
+        )
+    return out_rows
+
+
+def log_eval_table_to_wandb(
+    rows: list[list[Any]],
+    *,
+    project: str,
+    entity: str | None,
+    name: str,
+    group: str,
+    tags: list[str],
+    table_key: str = "eval/rollout_samples",
+    run_id: str | None = None,
+    summary_metrics: dict[str, Any] | None = None,
+) -> bool:
+    """Attach a sampled rollout `wandb.Table` (+ optional summary scalars) to a W&B run."""
+    if not rows:
+        return False
+    import pandas as pd
+    import wandb
+
+    init_kwargs: dict[str, Any] = {
+        "project": project,
+        "entity": entity,
+        "group": group,
+        "name": name,
+        "tags": tags,
+    }
+    if run_id:
+        init_kwargs["id"] = run_id
+        init_kwargs["resume"] = "allow"
+
+    wb_run = wandb.init(**init_kwargs)
+    try:
+        df_table = pd.DataFrame(rows, columns=list(EVAL_TABLE_COLUMNS))
+        table = wandb.Table(dataframe=df_table)
+        payload: dict[str, Any] = {table_key: table}
+        if summary_metrics:
+            payload.update(summary_metrics)
+        wb_run.log(payload)
+    finally:
+        wb_run.finish()
+    return True

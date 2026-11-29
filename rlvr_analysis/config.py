@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from omegaconf import DictConfig
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -84,6 +84,15 @@ class RankTarget(StrEnumBase):
     R32 = "32"
 
 
+class WatchAlertKind(StrEnumBase):
+    INSTANCE_DOWN = "instance_down"
+    SSH_UNREACHABLE = "ssh_unreachable"
+    JOB_STALLED = "job_stalled"
+    IDLE_GPU_BURN = "idle_gpu_burn"
+    LOW_DISK = "low_disk"
+    ALL_DONE = "all_done"
+
+
 # ---------------------------------------------------------------------------
 # Shared Constants
 # ---------------------------------------------------------------------------
@@ -94,6 +103,7 @@ VERIFIER_FILE: Final[Path] = PACKAGE_ROOT / "data" / "verifiers.py"
 DEFAULT_SWEEP_FILE: Final[Path] = REPO_ROOT / "experiments" / "post1_switch_vs_skill" / "sweep.yaml"
 POST1_FIGURES_DIR: Final[Path] = REPO_ROOT / "experiments" / "post1_switch_vs_skill" / "figures"
 NOTEBOOK_GLOB: Final[str] = "experiments/**/notebooks/*.ipynb"
+VAST_API_BASE_URL: Final[str] = "https://console.vast.ai/api/v0"
 
 IM_START_TOKEN: Final[str] = "<|im_start|>"
 IM_END_TOKEN: Final[str] = "<|im_end|>"
@@ -288,8 +298,19 @@ class EnvSettings(BaseSettings):
     hf_token: str | None = Field(default=None, validation_alias="HF_TOKEN", repr=False)
     hf_backup_repo: str | None = Field(default=None, validation_alias="HF_BACKUP_REPO")
     hf_sync_enabled: bool = Field(default=True, validation_alias="HF_SYNC_ENABLED")
+    hf_sync_interval_minutes: int = Field(default=5, validation_alias="HF_SYNC_INTERVAL_MINUTES")
 
-    # 2. Disk & cache directories (CACHE_ROOT auto-derives sub-caches unless overridden)
+    # 2. Vast.ai resilience, watchdog & optional auto-stop (reads VAST_INSTANCE_ID or Vast's CONTAINER_ID)
+    vast_api_key: str | None = Field(default=None, validation_alias="VAST_API_KEY", repr=False)
+    vast_instance_id: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("VAST_INSTANCE_ID", "CONTAINER_ID"),
+    )
+    vast_auto_stop: bool = Field(default=False, validation_alias="VAST_AUTO_STOP")
+    stall_timeout_minutes: int = Field(default=25, validation_alias="STALL_TIMEOUT_MINUTES")
+    max_auto_retries: int = Field(default=2, validation_alias="MAX_AUTO_RETRIES")
+
+    # 3. Disk & cache directories (CACHE_ROOT auto-derives sub-caches unless overridden)
     cache_root: Path | None = Field(default=None, validation_alias="CACHE_ROOT")
     hf_home: Path | None = Field(default=None, validation_alias="HF_HOME")
     torch_home: Path | None = Field(default=None, validation_alias="TORCH_HOME")
@@ -297,7 +318,7 @@ class EnvSettings(BaseSettings):
     wandb_dir: Path | None = Field(default=None, validation_alias="WANDB_DIR")
     ray_tmpdir: Path | None = Field(default=None, validation_alias="RAY_TMPDIR")
 
-    # 3. Distributed / GPU runtime stability (`verl` + `vLLM` + `Ray` + `Hydra`)
+    # 4. Distributed / GPU runtime stability (`verl` + `vLLM` + `Ray` + `Hydra`)
     cuda_visible_devices: str | None = Field(default=None, validation_alias="CUDA_VISIBLE_DEVICES")
     vllm_worker_multiproc_method: str = Field(
         default="spawn", validation_alias="VLLM_WORKER_MULTIPROC_METHOD"
@@ -312,6 +333,8 @@ class EnvSettings(BaseSettings):
         "wandb_entity",
         "hf_token",
         "hf_backup_repo",
+        "vast_api_key",
+        "vast_instance_id",
         "cache_root",
         "hf_home",
         "torch_home",
@@ -330,6 +353,9 @@ class EnvSettings(BaseSettings):
     @field_validator(
         "wandb_project",
         "wandb_mode",
+        "hf_sync_interval_minutes",
+        "stall_timeout_minutes",
+        "max_auto_retries",
         "vllm_worker_multiproc_method",
         "tokenizers_parallelism",
         "hydra_full_error",
@@ -340,9 +366,12 @@ class EnvSettings(BaseSettings):
     @classmethod
     def _fallback_to_default_if_blank(cls, v: Any, info: Any) -> Any:
         if isinstance(v, str) and not v.strip():
-            defaults = {
+            defaults: dict[str, Any] = {
                 "wandb_project": "rlvr-analysis",
                 "wandb_mode": "online",
+                "hf_sync_interval_minutes": 5,
+                "stall_timeout_minutes": 25,
+                "max_auto_retries": 2,
                 "vllm_worker_multiproc_method": "spawn",
                 "tokenizers_parallelism": "false",
                 "hydra_full_error": "1",
@@ -467,6 +496,12 @@ class EnvSettings(BaseSettings):
             "HF_TOKEN": "set (***)" if self.hf_token else None,
             "HF_BACKUP_REPO": self.hf_backup_repo,
             "HF_SYNC_ENABLED": self.hf_sync_enabled,
+            "HF_SYNC_INTERVAL_MINUTES": self.hf_sync_interval_minutes,
+            "VAST_API_KEY": "set (***)" if self.vast_api_key else None,
+            "VAST_INSTANCE_ID": self.vast_instance_id,
+            "VAST_AUTO_STOP": self.vast_auto_stop,
+            "STALL_TIMEOUT_MINUTES": self.stall_timeout_minutes,
+            "MAX_AUTO_RETRIES": self.max_auto_retries,
             "CACHE_ROOT": str(self.cache_root) if self.cache_root else None,
             "RESOLVED_CACHES": caches,
             "CUDA_VISIBLE_DEVICES": self.cuda_visible_devices,

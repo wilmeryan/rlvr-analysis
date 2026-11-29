@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
+import os
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +40,8 @@ from rlvr_analysis.train.init_lora import validate_lora_targets
 from rlvr_analysis.train.telemetry import (
     archive_and_prune_checkpoints,
     build_rollout_metrics_jsonl,
+    collect_verl_eval_table_rows,
+    log_eval_table_to_wandb,
 )
 
 logger = get_logger(__name__)
@@ -269,12 +276,22 @@ def build_verl_command(
     return cmd, env_updates
 
 
-def compress_train_rollouts(rollout_dir: Path) -> int:
-    """Gzip raw step_*.jsonl rollout dumps to keep 500-step archives at ~60 MB."""
+def compress_train_rollouts(
+    rollout_dir: Path,
+    keep_newest_uncompressed: bool = False,
+) -> int:
+    """Gzip raw step_*.jsonl rollout dumps (skipping the newest active file when mid-run)."""
     if not rollout_dir.exists():
         return 0
+
+    def _step_key(p: Path) -> tuple[int, str]:
+        digits = "".join(ch for ch in p.stem if ch.isdigit())
+        return (int(digits) if digits else 0, p.name)
+
+    files = sorted(rollout_dir.glob("*.jsonl"), key=_step_key)
+    targets = files[:-1] if keep_newest_uncompressed else files
     compressed = 0
-    for jsonl in sorted(rollout_dir.glob("*.jsonl")):
+    for jsonl in targets:
         gz_path = jsonl.with_suffix(".jsonl.gz")
         with jsonl.open("rb") as src, gzip.open(gz_path, "wb", compresslevel=6) as dst:
             shutil.copyfileobj(src, dst)
@@ -283,17 +300,46 @@ def compress_train_rollouts(rollout_dir: Path) -> int:
     return compressed
 
 
+def _terminate_process_group(proc: subprocess.Popen[str], stop_ray: bool = False) -> None:
+    """Terminate an entire POSIX process group (and optionally Ray workers) after a hang."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=3.0)
+            return
+        os.killpg(pgid, signal.SIGKILL)
+    if stop_ray and shutil.which("ray"):
+        with contextlib.suppress(Exception):
+            subprocess.run(["ray", "stop", "--force"], check=False, capture_output=True, timeout=10)
+
+
 def _run_with_tee_and_watcher(
     cmd: list[str],
     env: dict[str, str],
     paths: RunPaths,
     milestones: set[int],
+    *,
+    group_size: int = 8,
     poll_interval_sec: float = 15.0,
+    stall_timeout_sec: float | None = None,
+    hf_sync_interval_sec: float = 300.0,
+    sync_fn: Callable[[], None] | None = None,
+    stop_ray_on_stall: bool = False,
 ) -> int:
-    """Stream verl stdout+stderr to both console and `train.log` while pruning old FSDP shards live."""
+    """Stream verl output to console + `train.log`, pruning shards, syncing HF, and catching hangs."""
     stop_event = threading.Event()
+    paths.root.mkdir(parents=True, exist_ok=True)
+    last_output_ts = time.monotonic()
+    last_hf_sync_ts = time.monotonic()
+    last_synced_stats_size = (
+        paths.lora_stats_file.stat().st_size if paths.lora_stats_file.exists() else 0
+    )
+    stalled = False
+    proc_holder: list[subprocess.Popen[str]] = []
 
     def _watcher() -> None:
+        nonlocal last_hf_sync_ts, last_synced_stats_size, stalled
         while not stop_event.wait(poll_interval_sec):
             try:
                 archive_and_prune_checkpoints(
@@ -302,6 +348,41 @@ def _run_with_tee_and_watcher(
                     lora_stats_path=paths.lora_stats_file,
                     is_final=False,
                 )
+                compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=True)
+
+                now = time.monotonic()
+                cur_stats_size = (
+                    paths.lora_stats_file.stat().st_size if paths.lora_stats_file.exists() else 0
+                )
+                if (
+                    sync_fn is not None
+                    and cur_stats_size > last_synced_stats_size
+                    and (now - last_hf_sync_ts) >= hf_sync_interval_sec
+                ):
+                    build_rollout_metrics_jsonl(
+                        rollout_train_dir=paths.rollouts_train_dir,
+                        out_metrics_path=paths.metrics_file,
+                        train_log_path=paths.train_log_file,
+                        group_size=group_size,
+                    )
+                    sync_fn()
+                    last_synced_stats_size = cur_stats_size
+                    last_hf_sync_ts = now
+
+                if (
+                    stall_timeout_sec is not None
+                    and stall_timeout_sec > 0
+                    and proc_holder
+                    and (now - last_output_ts) > stall_timeout_sec
+                ):
+                    stalled = True
+                    logger.error(
+                        "Detected verl stall (no output for %.1fs > %.1fs); terminating process group.",
+                        now - last_output_ts,
+                        stall_timeout_sec,
+                    )
+                    _terminate_process_group(proc_holder[0], stop_ray=stop_ray_on_stall)
+                    return
             except Exception as exc:
                 logger.warning("Live checkpoint watcher error: %s", exc)
 
@@ -317,9 +398,12 @@ def _run_with_tee_and_watcher(
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
             )
+            proc_holder.append(proc)
             assert proc.stdout is not None
             for line in proc.stdout:
+                last_output_ts = time.monotonic()
                 sys.stdout.write(line)
                 sys.stdout.flush()
                 log_fh.write(line)
@@ -329,9 +413,67 @@ def _run_with_tee_and_watcher(
         stop_event.set()
         watcher.join(timeout=5.0)
 
+    if stalled:
+        raise TimeoutError(f"verl stalled with no output for > {stall_timeout_sec}s")
     if rc != 0:
         raise subprocess.CalledProcessError(rc, cmd)
     return rc
+
+
+def run_verl_with_resilience(
+    cmd: list[str],
+    env: dict[str, str],
+    paths: RunPaths,
+    milestones: set[int],
+    *,
+    allow_auto_resume: bool = True,
+    max_retries: int = 2,
+    retry_backoff_sec: float = 15.0,
+    group_size: int = 8,
+    poll_interval_sec: float = 15.0,
+    stall_timeout_sec: float | None = None,
+    hf_sync_interval_sec: float = 300.0,
+    sync_fn: Callable[[], None] | None = None,
+    stop_ray_on_stall: bool = False,
+) -> int:
+    """Execute `verl` with stall detection, incremental HF sync, and bounded auto-resume retries."""
+    effective_retries = max(0, int(max_retries)) if allow_auto_resume else 0
+    for attempt in range(effective_retries + 1):
+        try:
+            return _run_with_tee_and_watcher(
+                cmd=cmd,
+                env=env,
+                paths=paths,
+                milestones=milestones,
+                group_size=group_size,
+                poll_interval_sec=poll_interval_sec,
+                stall_timeout_sec=stall_timeout_sec,
+                hf_sync_interval_sec=hf_sync_interval_sec,
+                sync_fn=sync_fn,
+                stop_ray_on_stall=stop_ray_on_stall,
+            )
+        except (TimeoutError, subprocess.CalledProcessError) as exc:
+            archive_and_prune_checkpoints(
+                ckpt_dir=paths.checkpoints_dir,
+                milestone_steps=milestones,
+                lora_stats_path=paths.lora_stats_file,
+                is_final=False,
+            )
+            compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=False)
+            if sync_fn is not None:
+                with contextlib.suppress(Exception):
+                    sync_fn()
+            if attempt >= effective_retries:
+                raise
+            logger.warning(
+                "Attempt %d/%d failed (%s); auto-resuming in %.1fs via resume_mode=auto...",
+                attempt + 1,
+                effective_retries + 1,
+                exc,
+                retry_backoff_sec,
+            )
+            time.sleep(retry_backoff_sec)
+    return 1
 
 
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
@@ -377,20 +519,48 @@ def main(cfg: DictConfig) -> None:
     if not paths.step0_dir.exists():
         shutil.copytree(init_adapter, paths.step0_dir)
 
+    wandb_run_id: str | None = None
     if bool(cfg.logging.use_wandb):
-        env_updates["WANDB_RUN_ID"] = get_or_create_wandb_id(paths)
+        wandb_run_id = get_or_create_wandb_id(paths)
+        env_updates["WANDB_RUN_ID"] = wandb_run_id
 
     env = settings.build_subprocess_env(env_updates)
     milestones = {int(s) for s in cfg.task.milestone_steps}
+
+    def _push_hf() -> None:
+        sync_hf_artifacts(
+            SyncMode.PUSH,
+            subpath=paths.root,
+            repo=cfg.logging.get("hf_backup_repo"),
+            cfg_enabled=cfg.logging.get("hf_sync_enabled"),
+            settings=settings,
+            ws=ws,
+        )
+
+    stall_sec = (
+        float(settings.stall_timeout_minutes) * 60.0 if settings.stall_timeout_minutes > 0 else None
+    )
     logger.info("Starting %s (run_dir=%s)", cfg.exp_name, paths.root)
     exit_code = 0
     try:
-        _run_with_tee_and_watcher(cmd=cmd, env=env, paths=paths, milestones=milestones)
-    except subprocess.CalledProcessError as exc:
-        exit_code = exc.returncode
+        run_verl_with_resilience(
+            cmd=cmd,
+            env=env,
+            paths=paths,
+            milestones=milestones,
+            allow_auto_resume=(str(cfg.infra.resume_mode) == "auto"),
+            max_retries=settings.max_auto_retries,
+            group_size=int(cfg.algo.group_size),
+            stall_timeout_sec=stall_sec,
+            hf_sync_interval_sec=max(60.0, float(settings.hf_sync_interval_minutes) * 60.0),
+            sync_fn=_push_hf,
+            stop_ray_on_stall=True,
+        )
+    except (TimeoutError, subprocess.CalledProcessError) as exc:
+        exit_code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 124
         raise
     finally:
-        n_gz = compress_train_rollouts(paths.rollouts_train_dir)
+        n_gz = compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=False)
         n_metrics = build_rollout_metrics_jsonl(
             rollout_train_dir=paths.rollouts_train_dir,
             out_metrics_path=paths.metrics_file,
@@ -411,15 +581,23 @@ def main(cfg: DictConfig) -> None:
         )
         if exit_code == 0:
             paths.done_file.write_text("ok\n", encoding="utf-8")
+            if bool(cfg.logging.use_wandb) and bool(cfg.eval.get("log_wandb_table", True)):
+                with contextlib.suppress(Exception):
+                    table_rows = collect_verl_eval_table_rows(
+                        paths.rollouts_eval_dir, milestone_steps=milestones
+                    )
+                    log_eval_table_to_wandb(
+                        table_rows,
+                        project=settings.resolve_wandb_project(cfg.logging.get("wandb_project")),
+                        entity=settings.resolve_wandb_entity(cfg.logging.get("wandb_entity")),
+                        name=str(cfg.exp_name),
+                        group=str(cfg.exp_group),
+                        tags=[str(t) for t in cfg.logging.tags],
+                        table_key="eval/milestone_rollout_samples",
+                        run_id=wandb_run_id,
+                    )
         try:
-            sync_hf_artifacts(
-                SyncMode.PUSH,
-                subpath=paths.root,
-                repo=cfg.logging.get("hf_backup_repo"),
-                cfg_enabled=cfg.logging.get("hf_sync_enabled"),
-                settings=settings,
-                ws=ws,
-            )
+            _push_hf()
         except Exception as exc:
             logger.warning("HF Hub backup failed: %s", exc)
 

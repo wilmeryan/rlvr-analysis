@@ -816,3 +816,171 @@ def test_central_config_enums_paths_and_env_settings(
     assert res_env.exit_code == 0
     assert "set (***)" in res_env.stdout
     assert "hf_super_secret_token" not in res_env.stdout
+
+
+def test_stall_watchdog_auto_resume_and_safe_midrun_gzip(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    from rlvr_analysis.config import RunPaths
+    from rlvr_analysis.train.launch_verl import run_verl_with_resilience
+
+    paths = RunPaths(tmp_path / "run_stall")
+    paths.rollouts_train_dir.mkdir(parents=True)
+    for step in (1, 2, 10):
+        (paths.rollouts_train_dir / f"{step}.jsonl").write_text(
+            json.dumps({"input": "Q", "output": "A", "score": 1.0}) + "\n"
+        )
+
+    # Mid-run gzip leaves newest file (10.jsonl) uncompressed so active writers are never raced
+    assert compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=True) == 2
+    assert (paths.rollouts_train_dir / "1.jsonl.gz").exists()
+    assert (paths.rollouts_train_dir / "2.jsonl.gz").exists()
+    assert (paths.rollouts_train_dir / "10.jsonl").exists()
+
+    # Simulate a child job that hangs silently on attempt 1, gets terminated by stall watchdog,
+    # syncs partial artifacts, and succeeds on attempt 2
+    marker = tmp_path / "attempt_marker.txt"
+    script = (
+        "import pathlib, time\n"
+        f"m = pathlib.Path({str(marker)!r})\n"
+        "if not m.exists():\n"
+        "    m.write_text('1')\n"
+        "    print('step:1 starting...', flush=True)\n"
+        "    time.sleep(10)\n"
+        "print('step:2 resumed and finished!', flush=True)\n"
+    )
+    sync_calls: list[int] = []
+    rc = run_verl_with_resilience(
+        cmd=[sys.executable, "-c", script],
+        env=os.environ.copy(),
+        paths=paths,
+        milestones={0, 10},
+        allow_auto_resume=True,
+        max_retries=1,
+        retry_backoff_sec=0.05,
+        poll_interval_sec=0.05,
+        stall_timeout_sec=0.2,
+        sync_fn=lambda: sync_calls.append(1),
+        stop_ray_on_stall=False,
+    )
+    assert rc == 0
+    assert len(sync_calls) >= 1
+    assert "step:2 resumed and finished!" in paths.train_log_file.read_text(encoding="utf-8")
+
+
+def test_vast_watch_alerts_auto_stop_and_eval_wandb_table_sampling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rlvr_analysis.ops as ops
+    from rlvr_analysis.config import EnvSettings, WatchAlertKind
+    from rlvr_analysis.train.telemetry import (
+        collect_verl_eval_table_rows,
+        sample_eval_rollout_table_rows,
+    )
+
+    monkeypatch.delenv("VAST_INSTANCE_ID", raising=False)
+    monkeypatch.setenv("CONTAINER_ID", "424242")
+    monkeypatch.setenv("VAST_API_KEY", "vast_secret_key")
+    monkeypatch.setenv("VAST_AUTO_STOP", "1")
+    settings = EnvSettings()
+    assert settings.vast_instance_id == 424242
+    assert "vast_secret_key" not in repr(settings)
+
+    api_calls: list[tuple[str, str, dict | None]] = []
+
+    def _fake_api(
+        method: str, path: str, api_key: str, payload: dict | None = None, **_: object
+    ) -> dict:
+        api_calls.append((method, path, payload))
+        return {
+            "instances": {
+                "id": 424242,
+                "actual_status": "exited",
+                "dph_total": 2.35,
+                "gpu_util": 0.0,
+                "ssh_host": "ssh5.vast.ai",
+                "ssh_port": 41822,
+            }
+        }
+
+    monkeypatch.setattr(ops, "_vast_api_request", _fake_api)
+    info = ops.fetch_vast_instance(424242, "vast_secret_key")
+    assert info.status == "exited"
+    assert info.ssh_port == 41822
+
+    snap = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=0.0,
+        disk_free_gb=8.5,
+        active_run="post1_kk_r32_s1",
+        latest_step=140,
+        log_age_sec=1800.0,
+        done_runs=2,
+        total_runs=2,
+    )
+    alerts = ops.evaluate_watch_health(
+        vast_info=ops.VastInstanceInfo(instance_id=424242, status="running", dph_total=2.35),
+        ssh_snap=snap,
+        stall_minutes=20.0,
+        consecutive_idle_checks=2,
+        min_disk_gb=20.0,
+        expected_runs=2,
+    )
+    kinds = {a.kind for a in alerts}
+    assert WatchAlertKind.JOB_STALLED in kinds
+    assert WatchAlertKind.LOW_DISK in kinds
+    assert WatchAlertKind.IDLE_GPU_BURN in kinds
+    assert WatchAlertKind.ALL_DONE in kinds
+
+    assert ops.maybe_auto_stop_vast_instance(settings=settings) is True
+    assert api_calls[-1] == ("PUT", "instances/424242/", {"state": "stopped"})
+
+    # Stratified W&B eval rollout Table sampling across difficulties & pass/fail
+    eval_dir = tmp_path / "rollouts_eval"
+    eval_dir.mkdir()
+    eval_recs = [
+        {
+            "prompt_id": "p1",
+            "difficulty": "n=3",
+            "reward": 1.0,
+            "completion": "c1",
+            "sample_idx": 0,
+        },
+        {
+            "prompt_id": "p1",
+            "difficulty": "n=3",
+            "reward": 1.0,
+            "completion": "dup",
+            "sample_idx": 1,
+        },
+        {
+            "prompt_id": "p2",
+            "difficulty": "n=3",
+            "reward": 0.0,
+            "completion": "c2",
+            "sample_idx": 0,
+        },
+        {
+            "prompt_id": "p3",
+            "difficulty": "n=7_ood",
+            "reward": 0.0,
+            "completion": "c3",
+            "sample_idx": 0,
+        },
+        {
+            "prompt_id": "p4",
+            "difficulty": "n=7_ood",
+            "reward": 1.0,
+            "completion": "c4",
+            "sample_idx": 0,
+        },
+    ]
+    rows = sample_eval_rollout_table_rows(eval_recs, max_rows=4, step=50)
+    assert len(rows) == 4
+    assert {r[1] for r in rows} == {"p1", "p2", "p3", "p4"}
+
+    (eval_dir / "50.jsonl").write_text("\n".join(json.dumps(r) for r in eval_recs) + "\n")
+    collected = collect_verl_eval_table_rows(eval_dir, milestone_steps={0, 50}, per_step_rows=3)
+    assert len(collected) == 3
+    assert all(r[0] == 50 for r in collected)

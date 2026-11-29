@@ -90,6 +90,13 @@ def sweep(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Dry-run every entry in the sweep phase")
     ] = False,
+    auto_stop: Annotated[
+        bool | None,
+        typer.Option(
+            "--auto-stop/--no-auto-stop",
+            help="Stop Vast.ai instance (disk preserved) after sweep completes (defaults to VAST_AUTO_STOP)",
+        ),
+    ] = None,
 ) -> None:
     """Execute a resumable phase from experiments/<post>/sweep.yaml (skips DONE runs)."""
     if not file.exists():
@@ -119,6 +126,13 @@ def sweep(
 
         typer.echo(f"\n[{idx}/{len(runs)}] Sweep entry: {exp_name}")
         train(exp=exp, seed=seed, infra=infra, dry_run=dry_run, override=overrides)
+
+    if not dry_run:
+        from rlvr_analysis.ops import maybe_auto_stop_vast_instance
+
+        settings = EnvSettings()
+        sync_hf_artifacts(mode=SyncMode.PUSH, settings=settings, ws=ws)
+        maybe_auto_stop_vast_instance(settings=settings, enabled_override=auto_stop)
 
 
 @app.command()
@@ -343,6 +357,64 @@ def sync(
 ) -> None:
     """Push or pull PEFT milestone adapters, gzipped rollouts, and metrics via private HF Hub."""
     sync_hf_artifacts(mode=mode, subpath=subpath, repo=repo)
+
+
+@app.command("watch")
+def watch(
+    instance_id: Annotated[
+        int | None,
+        typer.Option(
+            "--instance-id", "-i", help="Vast.ai instance ID (defaults to VAST_INSTANCE_ID)"
+        ),
+    ] = None,
+    ssh: Annotated[
+        str | None,
+        typer.Option(
+            "--ssh", help="SSH target (e.g. root@ssh5.vast.ai; auto-detected from API if omitted)"
+        ),
+    ] = None,
+    port: Annotated[int, typer.Option("--port", "-p", help="SSH port")] = 22,
+    remote_dir: Annotated[
+        str, typer.Option("--remote-dir", help="Repo path on remote Vast.ai host")
+    ] = "/workspace/rlvr-analysis",
+    interval: Annotated[int, typer.Option("--interval", help="Polling interval in seconds")] = 60,
+    stall_minutes: Annotated[
+        float,
+        typer.Option("--stall-minutes", help="Alert if active train.log has no output for N min"),
+    ] = 20.0,
+    expected_runs: Annotated[
+        int,
+        typer.Option(
+            "--expected-runs", help="Optional target DONE count for sweep completion alert"
+        ),
+    ] = 0,
+    auto_stop_on_done: Annotated[
+        bool,
+        typer.Option(
+            "--auto-stop-on-done",
+            help="Stop Vast.ai instance via API once all --expected-runs have DONE",
+        ),
+    ] = False,
+    once: Annotated[
+        bool, typer.Option("--once", help="Run a single health check and exit (non-zero on alert)")
+    ] = False,
+) -> None:
+    """Monitor a remote Vast.ai H100 instance from your laptop (API health, SSH step progress, idle burn)."""
+    from rlvr_analysis.ops import watch_vast_instance
+
+    rc = watch_vast_instance(
+        instance_id=instance_id,
+        ssh_target=ssh,
+        ssh_port=port,
+        remote_dir=remote_dir,
+        interval_sec=interval,
+        stall_minutes=stall_minutes,
+        expected_runs=expected_runs,
+        auto_stop_on_done=auto_stop_on_done,
+        once=once,
+    )
+    if rc != 0:
+        raise typer.Exit(code=rc)
 
 
 @app.command()

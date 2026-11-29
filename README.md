@@ -16,13 +16,14 @@ Codebase for an ongoing **series of experiments and mechanistic interpretability
 ## Quickstart
 
 ```bash
-# 1. Local CPU verification (no GPU required)
+# 1. Local CPU verification & remote Vast.ai watcher (no local GPU required)
 uv sync --extra dev
 uv run rlvr --help
 uv run rlvr env
 make test
 make lint       # ruff check + ruff format --check + ty check
 uv run rlvr train --exp killswitch_kk --dry-run
+uv run rlvr watch --instance-id <id> --expected-runs 8 --auto-stop-on-done
 
 # 2. On Vast.ai 1x/2x H100-80GB (official verl + vLLM container)
 cp .env.example .env            # Fill credentials & CACHE_ROOT; inspect via `uv run rlvr env`
@@ -40,13 +41,19 @@ All environment variables are loaded and validated automatically via `pydantic-s
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `WANDB_API_KEY` | `None` | Weights & Biases API key (required when `logging.use_wandb=true`) |
+| `WANDB_API_KEY` | `None` | Weights & Biases API key (live scalars + sampled eval rollout `wandb.Table`s) |
 | `WANDB_ENTITY` | `None` | W&B team or username |
 | `WANDB_PROJECT` | `rlvr-analysis` | W&B project name |
 | `WANDB_MODE` | `online` | `online` \| `offline` \| `disabled` |
 | `HF_TOKEN` | `None` | HuggingFace token (avoids Hub rate limits; required for private sync) |
-| `HF_BACKUP_REPO` | `None` | Private HF dataset repo (`user/repo`) for checkpoint & rollout backup |
+| `HF_BACKUP_REPO` | `None` | Private HF dataset repo (`user/repo`) for incremental checkpoint & rollout backup |
 | `HF_SYNC_ENABLED` | `1` | Auto-sync run artifacts to `HF_BACKUP_REPO` (`1`/`0` or `true`/`false`) |
+| `HF_SYNC_INTERVAL_MINUTES` | `5` | Minimum interval between mid-run incremental HF Hub checkpoint syncs |
+| `VAST_API_KEY` | `None` | Vast.ai API key for `rlvr watch` polling and optional sweep auto-stop |
+| `VAST_INSTANCE_ID` | `CONTAINER_ID` | Vast.ai instance ID (auto-populated from `CONTAINER_ID` inside Vast containers) |
+| `VAST_AUTO_STOP` | `0` | Stop Vast.ai instance (preserving disk) when `rlvr sweep` completes (`1`/`0`) |
+| `STALL_TIMEOUT_MINUTES` | `25` | Kill hung `verl`/Ray process group & auto-resume if `train.log` stalls > N min |
+| `MAX_AUTO_RETRIES` | `2` | Max automatic `resume_mode=auto` restarts on silent stall or transient crash |
 | `CACHE_ROOT` | `None` | Base cache dir (e.g. `/workspace/.cache`); auto-derives `HF_HOME`, `TORCH_HOME`, `VLLM_CACHE_ROOT`, `WANDB_DIR`, and `RAY_TMPDIR` unless individually set |
 | `CUDA_VISIBLE_DEVICES` | `None` | Optional GPU device pin (e.g. `0` or `0,1`) |
 | `VLLM_WORKER_MULTIPROC_METHOD` | `spawn` | Prevents CUDA fork re-init errors inside `vLLM` + `Ray` |

@@ -28,6 +28,8 @@ eval:
   pass_k_temperature: 1.0
   full_math500: false
   full_test: false
+  log_wandb_table: true
+  wandb_table_samples: 24
 
 hydra:
   job:
