@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/wilmeryan/rlvr-analysis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wilmeryan/rlvr-analysis/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
 
 Reproducible RLVR research codebase for the 3-post **Switch vs. Skill in RLVR** series:
 1. **Post 1 (Capacity & Rollouts):** Unbiased Dr. GRPO (`r=1` vs. `r=32` LoRA) on high-prior `MATH` vs. low-prior `Knights & Knaves` (`Qwen3-8B-Base`, BF16, `verl` + vLLM).
@@ -13,11 +15,11 @@ Reproducible RLVR research codebase for the 3-post **Switch vs. Skill in RLVR** 
 
 ```bash
 # 1. Local CPU verification (no GPU required)
-pip install -e ".[dev]"
-rlvr --help
+uv sync --extra dev
+uv run rlvr --help
 make test
-make lint
-rlvr train --exp killswitch_kk --dry-run
+make lint       # ruff check + ruff format --check + ty check
+uv run rlvr train --exp killswitch_kk --dry-run
 
 # 2. On Vast.ai 1x/2x H100-80GB (official verl + vLLM container)
 cp .env.example .env            # Add WANDB_API_KEY, HF_TOKEN, HF_BACKUP_REPO

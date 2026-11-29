@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
@@ -64,9 +65,9 @@ def load_rollout_records(
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import torch  # ty: ignore[import-not-found]
+    from peft import PeftModel  # ty: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # ty: ignore[import-not-found]
 
     src_dir = Path(cfg.runs_root) / str(cfg.algo.source_run) / "rollouts_train"
     records = load_rollout_records(
@@ -115,7 +116,7 @@ def main(cfg: DictConfig) -> None:
             group=str(cfg.exp_group),
             name=str(cfg.exp_name),
             tags=[str(t) for t in cfg.logging.tags] + ["sft_replay"],
-            config=OmegaConf.to_container(cfg, resolve=True),
+            config=cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True)),
         )
 
     batch_size = int(cfg.algo.batch_size)
@@ -132,8 +133,9 @@ def main(cfg: DictConfig) -> None:
             input_ids_list, labels_list = [], []
             for rec in chunk:
                 p_ids = tokenizer.encode(rec["prompt"], add_special_tokens=False)
-                c_ids = tokenizer.encode(rec["completion"], add_special_tokens=False) + [
-                    tokenizer.eos_token_id
+                c_ids = [
+                    *tokenizer.encode(rec["completion"], add_special_tokens=False),
+                    tokenizer.eos_token_id,
                 ]
                 full = (p_ids + c_ids)[:max_len]
                 labels = ([-100] * len(p_ids) + c_ids)[:max_len]

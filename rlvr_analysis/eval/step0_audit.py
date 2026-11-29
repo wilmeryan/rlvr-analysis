@@ -83,7 +83,7 @@ def _load_eval_questions(task: str) -> list[dict]:
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    from vllm import LLM, SamplingParams
+    from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
 
     out_dir = Path(cfg.runs_root) / "step0_audit"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -176,10 +176,11 @@ def main(cfg: DictConfig) -> None:
             summary_rows.append(row)
             print(f"[step0_audit] {row}")
 
-            if row["parse_fail_rate"] < 0.15:
-                if best_variant is None or row["pass@8"] > best_variant["pass@8"]:
-                    best_variant = row
-                    best_rollouts = logged
+            if row["parse_fail_rate"] < 0.15 and (
+                best_variant is None or row["pass@8"] > best_variant["pass@8"]
+            ):
+                best_variant = row
+                best_rollouts = logged
 
         manual_md.append(f"\n## Task: `{task}` (Best eligible: {best_variant})\n")
         for sample in best_rollouts[:15]:

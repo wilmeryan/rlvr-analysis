@@ -13,9 +13,9 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 import hydra
 import pandas as pd
@@ -107,7 +107,7 @@ def _sample_statement(
                 )
             elif kind == "implies":
                 fn = lambda assign, a=a, b=b, ca=claim_a, cb=claim_b: (  # noqa: E731
-                    (not (assign[a] == ca)) or (assign[b] == cb)
+                    (assign[a] != ca) or (assign[b] == cb)
                 )
                 text = (
                     f"If {names[a]} is a {_role_word(claim_a)}, then "
