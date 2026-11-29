@@ -9,6 +9,10 @@ from pathlib import Path
 import hydra
 from omegaconf import DictConfig
 
+from rlvr_analysis.config import CONFIGS_DIR, TaskName, WorkspacePaths, get_logger
+
+logger = get_logger(__name__)
+
 
 def load_eval_jsonl(path: Path) -> dict[str, dict]:
     """Load a fixed-200 eval rollout JSONL keyed by prompt_id (sample_idx==0)."""
@@ -31,8 +35,8 @@ def compute_flip_matrix(
 ) -> dict:
     """Compute exact 2x2 flip counts and failure-mode transitions between Base and RL."""
     shared_ids = sorted(set(base_records) & set(rl_records))
-    flips = Counter()
-    transitions = Counter()
+    flips: Counter[str] = Counter()
+    transitions: Counter[str] = Counter()
     flipped_examples: list[dict] = []
 
     for pid in shared_ids:
@@ -68,22 +72,21 @@ def compute_flip_matrix(
     }
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
     """Compare Base vs. RL eval JSONLs across runs/evals/ and write autopsy report."""
-    evals_dir = Path(cfg.runs_root) / "evals"
-    out_dir = Path(cfg.runs_root) / "autopsy"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ws = WorkspacePaths.from_config(cfg)
+    ws.autopsy_dir.mkdir(parents=True, exist_ok=True)
 
-    task = str(cfg.task.name)
-    base_path = evals_dir / f"{task}_base_n1" / "rollouts.jsonl"
+    task = TaskName(cfg.task.name)
+    base_path = ws.evals_dir / f"{task}_base_n1" / "rollouts.jsonl"
     if not base_path.exists():
-        print(f"[rollout_diff] Base eval not found at {base_path}; run `make eval` first.")
+        logger.warning("Base eval not found at %s; run `make eval` first.", base_path)
         return
 
     base_recs = load_eval_jsonl(base_path)
     summary: dict[str, dict] = {}
-    for run_eval in sorted(evals_dir.glob(f"{task}_*_n1")):
+    for run_eval in sorted(ws.evals_dir.glob(f"{task}_*_n1")):
         if run_eval.name == f"{task}_base_n1":
             continue
         rl_path = run_eval / "rollouts.jsonl"
@@ -97,10 +100,14 @@ def main(cfg: DictConfig) -> None:
             "flips": diff["flips"],
             "transitions": diff["transitions"],
         }
-        (out_dir / f"{run_eval.name}_flips.json").write_text(json.dumps(diff, indent=2) + "\n")
+        (ws.autopsy_dir / f"{run_eval.name}_flips.json").write_text(
+            json.dumps(diff, indent=2) + "\n", encoding="utf-8"
+        )
 
-    (out_dir / f"{task}_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"[rollout_diff] Wrote autopsy summaries -> {out_dir}")
+    (ws.autopsy_dir / f"{task}_summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    logger.info("Wrote autopsy summaries -> %s", ws.autopsy_dir)
 
 
 if __name__ == "__main__":

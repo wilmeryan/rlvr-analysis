@@ -1,19 +1,32 @@
-"""Unified Typer CLI for rlvr-analysis (composes with Hydra configs and verl)."""
+"""Unified Typer CLI for rlvr-analysis (composes with Hydra configs, Pydantic EnvSettings, and verl)."""
 
 from __future__ import annotations
 
 import glob
-import os
+import json
 import shlex
 import subprocess
 import sys
 from datetime import datetime
-from enum import Enum
 from pathlib import Path
 from typing import Annotated
 
 import typer
 import yaml
+
+from rlvr_analysis.config import (
+    DEFAULT_SWEEP_FILE,
+    HF_SYNC_IGNORE_PATTERNS,
+    NOTEBOOK_GLOB,
+    EnvSettings,
+    PromptTemplate,
+    RankTarget,
+    ReplayMode,
+    SyncMode,
+    TaskName,
+    TaskTarget,
+    WorkspacePaths,
+)
 
 app = typer.Typer(
     name="rlvr",
@@ -22,27 +35,10 @@ app = typer.Typer(
 )
 
 
-class TaskChoice(str, Enum):
-    all = "all"
-    math = "math"
-    kk = "kk"
-
-
-class RankChoice(str, Enum):
-    all = "all"
-    r1 = "1"
-    r32 = "32"
-
-
-class SyncMode(str, Enum):
-    push = "push"
-    pull = "pull"
-
-
 def _run_module(module: str, args: list[str]) -> None:
     cmd = [sys.executable, "-m", module, *args]
     typer.echo(f"$ {' '.join(shlex.quote(c) for c in cmd)}")
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, env=EnvSettings().build_subprocess_env(), check=True)
 
 
 @app.command()
@@ -67,14 +63,16 @@ def train(
     ] = None,
 ) -> None:
     """Launch a single Dr. GRPO RL run via Hydra -> verl."""
-    args = [
-        f"+exp={exp}",
-        f"seed={seed}",
-        f"infra={infra}",
-        f"dry_run={'true' if dry_run else 'false'}",
-        *(override or []),
-    ]
-    _run_module("rlvr_analysis.train.launch_verl", args)
+    _run_module(
+        "rlvr_analysis.train.launch_verl",
+        [
+            f"+exp={exp}",
+            f"seed={seed}",
+            f"infra={infra}",
+            f"dry_run={'true' if dry_run else 'false'}",
+            *(override or []),
+        ],
+    )
 
 
 @app.command()
@@ -82,7 +80,7 @@ def sweep(
     file: Annotated[
         Path,
         typer.Option("--file", "-f", help="Declarative sweep YAML manifest"),
-    ] = Path("experiments/post1_switch_vs_skill/sweep.yaml"),
+    ] = DEFAULT_SWEEP_FILE,
     phase: Annotated[
         str, typer.Option("--phase", "-p", help="Phase key (killswitch | lr_sweep | matrix)")
     ] = "killswitch",
@@ -104,6 +102,7 @@ def sweep(
         typer.echo(f"No runs found for phase '{phase}' in {file}", err=True)
         raise typer.Exit(code=1)
 
+    ws = WorkspacePaths()
     for idx, entry in enumerate(runs, 1):
         exp = entry["exp"]
         seed = int(entry.get("seed", 1))
@@ -114,8 +113,7 @@ def sweep(
             if ov.startswith("exp_name="):
                 exp_name = ov.split("=", 1)[1]
 
-        done_file = Path("runs") / exp_name / "DONE"
-        if done_file.exists() and not dry_run:
+        if ws.run(exp_name).done_file.exists() and not dry_run:
             typer.echo(f"[{idx}/{len(runs)}] Skipping completed run: {exp_name}")
             continue
 
@@ -126,23 +124,27 @@ def sweep(
 @app.command()
 def data(
     task: Annotated[
-        TaskChoice, typer.Option("--task", "-t", help="Dataset to build")
-    ] = TaskChoice.all,
+        TaskTarget, typer.Option("--task", "-t", help="Dataset to build")
+    ] = TaskTarget.ALL,
     template: Annotated[
-        str, typer.Option("--template", help="Locked template (no_template | qwen_math | r1_think)")
-    ] = "qwen_math",
+        PromptTemplate,
+        typer.Option("--template", help="Locked template (no_template | qwen_math | r1_think)"),
+    ] = PromptTemplate.QWEN_MATH,
     one_shot_n2: Annotated[
         bool, typer.Option("--one-shot-n2", help="Prepend disjoint n=2 1-shot example to K&K")
     ] = False,
 ) -> None:
     """Build deterministic verl Parquet datasets for MATH and/or K&K."""
-    if task in (TaskChoice.all, TaskChoice.math):
-        _run_module("rlvr_analysis.data.build_math", ["task=math", f"task.template={template}"])
-    if task in (TaskChoice.all, TaskChoice.kk):
+    if task in (TaskTarget.ALL, TaskTarget.MATH):
+        _run_module(
+            "rlvr_analysis.data.build_math",
+            [f"task={TaskName.MATH}", f"task.template={template}"],
+        )
+    if task in (TaskTarget.ALL, TaskTarget.KK):
         _run_module(
             "rlvr_analysis.data.build_kk",
             [
-                "task=kk",
+                f"task={TaskName.KK}",
                 f"task.template={template}",
                 f"task.use_one_shot_n2={'true' if one_shot_n2 else 'false'}",
             ],
@@ -152,11 +154,11 @@ def data(
 @app.command("init-lora")
 def init_lora(
     rank: Annotated[
-        RankChoice, typer.Option("--rank", "-r", help="LoRA rank to initialize")
-    ] = RankChoice.all,
+        RankTarget, typer.Option("--rank", "-r", help="LoRA rank to initialize")
+    ] = RankTarget.ALL,
 ) -> None:
     """Create deterministic Step-0 A_0 PEFT adapters (explicitly excluding lm_head)."""
-    ranks = ["r1", "r32"] if rank == RankChoice.all else [f"r{rank.value}"]
+    ranks = ["r1", "r32"] if rank is RankTarget.ALL else [f"r{rank}"]
     for r_cfg in ranks:
         _run_module("rlvr_analysis.train.init_lora", [f"lora={r_cfg}"])
 
@@ -178,23 +180,25 @@ def sft_replay(
         str, typer.Option("--source-run", help="Source RL run dir name under runs/")
     ] = "post1_kk_r32_s1",
     rank: Annotated[
-        RankChoice, typer.Option("--rank", "-r", help="Target LoRA rank(s)")
-    ] = RankChoice.all,
+        RankTarget, typer.Option("--rank", "-r", help="Target LoRA rank(s)")
+    ] = RankTarget.ALL,
     mode: Annotated[
-        str,
+        ReplayMode,
         typer.Option(
             "--mode",
             help="Replay mode (last_window [4,096 rollouts] | last_batch [256] | chrono [1..T])",
         ),
-    ] = "last_window",
+    ] = ReplayMode.LAST_WINDOW,
     override: Annotated[
         list[str] | None,
         typer.Option("--override", "-o", help="Extra Hydra override"),
     ] = None,
 ) -> None:
     """Run Day-4 / Post 2-3 Maximum-Likelihood SFT replay over archived RL rollouts."""
-    exp_preset = "post1_math_sft_last" if "math" in source_run.lower() else "post1_kk_sft_last"
-    ranks = ["r32", "r1"] if rank == RankChoice.all else [f"r{rank.value}"]
+    exp_preset = (
+        "post1_math_sft_last" if TaskName.MATH.value in source_run.lower() else "post1_kk_sft_last"
+    )
+    ranks = ["r32", "r1"] if rank is RankTarget.ALL else [f"r{rank}"]
     for r_cfg in ranks:
         _run_module(
             "rlvr_analysis.train.run_sft_replay",
@@ -210,7 +214,9 @@ def sft_replay(
 
 @app.command("eval")
 def eval_ckpt(
-    task: Annotated[str, typer.Option("--task", "-t", help="Task to evaluate (math | kk)")] = "kk",
+    task: Annotated[
+        TaskName, typer.Option("--task", "-t", help="Task to evaluate (math | kk)")
+    ] = TaskName.KK,
     adapter: Annotated[
         str | None, typer.Option("--adapter", "-a", help="PEFT adapter path (omit for Base)")
     ] = None,
@@ -253,18 +259,20 @@ def eval_ckpt(
     ] = None,
 ) -> None:
     """Evaluate Base or any saved PEFT LoRA checkpoint (with optional knockouts or stress splits)."""
-    args = [
-        f"task={task}",
-        f"eval.adapter_path={'null' if adapter is None else adapter}",
-        f"eval.lora_mask={'null' if lora_mask is None else lora_mask}",
-        f"eval.val_file={'null' if val_file is None else val_file}",
-        f"eval.max_tokens={'null' if max_tokens is None else max_tokens}",
-        f"eval.n_samples={n_samples}",
-        f"eval.full_math500={'true' if full_math500 else 'false'}",
-        f"eval.full_test={'true' if full_test else 'false'}",
-        *(override or []),
-    ]
-    _run_module("rlvr_analysis.eval.eval_checkpoint", args)
+    _run_module(
+        "rlvr_analysis.eval.eval_checkpoint",
+        [
+            f"task={task}",
+            f"eval.adapter_path={'null' if adapter is None else adapter}",
+            f"eval.lora_mask={'null' if lora_mask is None else lora_mask}",
+            f"eval.val_file={'null' if val_file is None else val_file}",
+            f"eval.max_tokens={'null' if max_tokens is None else max_tokens}",
+            f"eval.n_samples={n_samples}",
+            f"eval.full_math500={'true' if full_math500 else 'false'}",
+            f"eval.full_test={'true' if full_test else 'false'}",
+            *(override or []),
+        ],
+    )
 
 
 @app.command("lora-diff")
@@ -276,8 +284,6 @@ def lora_diff(
     ] = None,
 ) -> None:
     """Compare two LoRA checkpoints (e.g. Online RL vs. MLE Replay, or Seed 1 vs. Seed 2) on CPU."""
-    import json
-
     from rlvr_analysis.train.telemetry import compare_lora_checkpoints
 
     rows = compare_lora_checkpoints(ckpt_a, ckpt_b)
@@ -296,7 +302,9 @@ def lora_diff(
 
 @app.command()
 def autopsy(
-    task: Annotated[str, typer.Option("--task", "-t", help="Task to analyze (math | kk)")] = "kk",
+    task: Annotated[
+        TaskName, typer.Option("--task", "-t", help="Task to analyze (math | kk)")
+    ] = TaskName.KK,
     override: Annotated[
         list[str] | None,
         typer.Option("--override", "-o", help="Extra Hydra override"),
@@ -319,7 +327,7 @@ def plots(
 
 @app.command()
 def sync(
-    mode: Annotated[SyncMode, typer.Option("--mode", "-m", help="push or pull")] = SyncMode.push,
+    mode: Annotated[SyncMode, typer.Option("--mode", "-m", help="push or pull")] = SyncMode.PUSH,
     subpath: Annotated[
         str | None, typer.Option("--subpath", help="Optional subfolder under runs/")
     ] = None,
@@ -328,29 +336,24 @@ def sync(
     ] = None,
 ) -> None:
     """Push or pull PEFT milestone adapters, gzipped rollouts, and metrics via private HF Hub."""
-    if os.environ.get("HF_SYNC_ENABLED", "1") != "1":
-        typer.echo("[sync] HF_SYNC_ENABLED!=1; skipping.")
+    settings = EnvSettings()
+    if not settings.hf_sync_enabled:
+        typer.echo("[sync] HF_SYNC_ENABLED is false; skipping.")
         return
 
-    repo_id = repo or os.environ.get("HF_BACKUP_REPO", "")
+    repo_id = settings.resolve_hf_backup_repo(repo)
     if not repo_id:
         typer.echo("[sync] HF_BACKUP_REPO not set; skipping.", err=True)
         return
 
     from huggingface_hub import HfApi, snapshot_download
 
-    api = HfApi()
-    ignore = [
-        "**/latest/**",
-        "**/global_step_*/**",
-        "**/model_views/**",
-        "**/optim*",
-        "**/fsdp*",
-        "*.tmp",
-    ]
-    if mode == SyncMode.push:
+    ws = WorkspacePaths()
+    api = HfApi(token=settings.hf_token)
+    ignore = list(HF_SYNC_IGNORE_PATTERNS)
+    if mode is SyncMode.PUSH:
         api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
-        targets = [Path(subpath)] if subpath else [Path("artifacts/init_adapters"), Path("runs")]
+        targets = [Path(subpath)] if subpath else [ws.init_adapters_dir, ws.runs_root]
         for folder in targets:
             if folder.exists():
                 api.upload_folder(
@@ -362,8 +365,16 @@ def sync(
                 )
                 typer.echo(f"[sync] Pushed {folder} -> hf://datasets/{repo_id}/{folder}")
     else:
-        allow = [f"{subpath}/**"] if subpath else ["artifacts/init_adapters/**", "runs/**"]
-        snapshot_download(repo_id=repo_id, repo_type="dataset", local_dir=".", allow_patterns=allow)
+        allow = (
+            [f"{subpath}/**"] if subpath else [f"{ws.init_adapters_dir}/**", f"{ws.runs_root}/**"]
+        )
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=".",
+            allow_patterns=allow,
+            token=settings.hf_token,
+        )
         typer.echo(f"[sync] Pulled {allow} from hf://datasets/{repo_id}")
 
 
@@ -373,10 +384,10 @@ def tmux(
     cmd: Annotated[str, typer.Option("--cmd", "-c", help="Command to run inside detached tmux")],
 ) -> None:
     """Launch a long Vast.ai run inside a detached tmux session with tee'd log file."""
-    log_dir = Path("runs/_logs")
-    log_dir.mkdir(parents=True, exist_ok=True)
+    ws = WorkspacePaths()
+    ws.logs_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file = log_dir / f"{name}_{ts}.log"
+    log_file = ws.logs_dir / f"{name}_{ts}.log"
 
     check = subprocess.run(["tmux", "has-session", "-t", name], capture_output=True)
     if check.returncode == 0:
@@ -396,7 +407,7 @@ def tmux(
 def nb_clean(
     pattern: Annotated[
         str, typer.Option("--pattern", help="Glob for experiment notebooks")
-    ] = "experiments/**/notebooks/*.ipynb",
+    ] = NOTEBOOK_GLOB,
 ) -> None:
     """Strip cell outputs and execution counts from experiment notebooks before committing."""
     import nbformat
@@ -432,13 +443,8 @@ def smoke_test(
         typer.Option("--override", "-o", help="Extra Hydra override"),
     ] = None,
 ) -> None:
-    """Run cheap ~3-min E2E pipeline smoke test (Qwen3-0.6B-Base, 3 verl steps, 24GB GPU).
-
-    Verifies: K&K parquet build -> Step-0 A_0 init -> verl Dr. GRPO + vLLM -> PEFT adapter_config
-    preservation -> gzipped rollout archive -> optional 1-epoch MLE SFT replay.
-    """
-    import json
-
+    """Run cheap ~3-min E2E pipeline smoke test (Qwen3-0.6B-Base, 3 verl steps, 24GB GPU)."""
+    ws = WorkspacePaths()
     base_args = [
         "+exp=smoke_e2e",
         f"infra={infra}",
@@ -463,15 +469,15 @@ def smoke_test(
     typer.echo(
         "[smoke-test 4/4] Verifying saved artifacts (A_0, adapter_config, rollouts_train)..."
     )
-    run_dir = Path("runs/smoke_e2e_s1")
-    step0_cfg = json.loads((run_dir / "checkpoints/step_0/adapter_config.json").read_text())
-    step2_cfg = json.loads((run_dir / "checkpoints/step_2/adapter_config.json").read_text())
+    smoke_paths = ws.run("smoke_e2e_s1")
+    step0_cfg = json.loads((smoke_paths.step0_dir / "adapter_config.json").read_text())
+    step2_cfg = json.loads((smoke_paths.step_ckpt_dir(2) / "adapter_config.json").read_text())
     assert step0_cfg["r"] == 4, step0_cfg
     assert step2_cfg["r"] == 4, step2_cfg
     assert step2_cfg["lora_alpha"] == 32, step2_cfg
     assert "lm_head" not in step2_cfg.get("target_modules", []), step2_cfg
-    gz_files = list((run_dir / "rollouts_train").glob("*.jsonl.gz"))
-    assert gz_files, f"No gzipped training rollouts found under {run_dir / 'rollouts_train'}"
+    gz_files = list(smoke_paths.rollouts_train_dir.glob("*.jsonl.gz"))
+    assert gz_files, f"No gzipped training rollouts found under {smoke_paths.rollouts_train_dir}"
     typer.echo(
         f"  [OK] Verified step_0 & step_2 PEFT adapters + {len(gz_files)} gzipped rollout batch(es)."
     )
@@ -483,10 +489,10 @@ def smoke_test(
             [
                 "model=qwen3_0p6b_base",
                 "algo=sft_replay",
-                "task.train_file=data/processed/smoke_kk_train.parquet",
+                f"task.train_file={ws.smoke_kk_train_file}",
                 "lora=r32",
                 "lora.rank=4",
-                "lora.init_adapter_dir=artifacts/init_adapters/smoke_r4_seed42",
+                f"lora.init_adapter_dir={ws.init_adapters_dir / 'smoke_r4_seed42'}",
                 "algo.source_run=smoke_e2e_s1",
                 "algo.epochs=1",
                 "algo.batch_size=8",

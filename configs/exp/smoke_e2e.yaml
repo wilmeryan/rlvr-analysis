@@ -44,4 +44,4 @@ task:
     7: 0
 
 logging:
-  hf_sync_enabled: 0
+  hf_sync_enabled: false

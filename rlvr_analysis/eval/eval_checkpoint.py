@@ -1,13 +1,4 @@
-"""Evaluate Base or any PEFT LoRA checkpoint on fixed 200-prompt val, full test, or perturbed K&K sets.
-
-Supports:
-- Full unbiased `pass@{1,2,4,8,16,32,64}` curves (`<= n_samples`) from a single vLLM run.
-- Exact `prompt_token_ids` + `token_ids` saving on `sample_idx == 0` so Post 2 teacher-forced
-  LoRA log-prob & activation probes never suffer BPE re-tokenization drift.
-- Optional `eval.val_file` (e.g. `kk_val_perturbed.parquet`), `eval.max_tokens` (e.g. 4096 truncation
-  check), and `eval.lora_mask` (`drop_attn`, `drop_mlp`, `drop_layers:L1-L2`, `keep_layers:L1-L2`)
-  for zero-retraining surgical LoRA knockouts at full vLLM speed.
-"""
+"""Evaluate Base or any PEFT LoRA checkpoint on fixed 200-prompt val, full test, or perturbed K&K sets."""
 
 from __future__ import annotations
 
@@ -20,13 +11,21 @@ import hydra
 import pandas as pd
 from omegaconf import DictConfig
 
+from rlvr_analysis.config import (
+    CONFIGS_DIR,
+    PASS_K_GRID,
+    PromptTemplate,
+    TaskName,
+    WorkspacePaths,
+    get_logger,
+)
 from rlvr_analysis.data.templates import stop_strings_for_template
 from rlvr_analysis.data.verifiers import compute_score
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
 from rlvr_analysis.eval.step0_audit import pass_at_k
 from rlvr_analysis.train.telemetry import create_masked_lora_adapter
 
-PASS_K_GRID: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+logger = get_logger(__name__)
 
 
 def compute_pass_at_k_curve(
@@ -37,35 +36,35 @@ def compute_pass_at_k_curve(
     if not counts:
         return {}
     min_n = min(n for n, _ in counts)
-    curve: dict[str, float] = {}
-    for k_val in ks:
-        if k_val <= min_n:
-            vals = [pass_at_k(n, c, k_val) for n, c in counts]
-            curve[str(k_val)] = round(sum(vals) / len(vals), 4)
-    return curve
+    return {
+        str(k_val): round(sum(pass_at_k(n, c, k_val) for n, c in counts) / len(counts), 4)
+        for k_val in ks
+        if k_val <= min_n
+    }
 
 
-def _resolve_eval_path(cfg: DictConfig) -> tuple[Path, str]:
-    custom_val = cfg.eval.get("val_file")
-    if custom_val is not None and str(custom_val).lower() != "none":
-        p = Path(str(custom_val))
-        return p, f"_{p.stem}"
-    task = str(cfg.task.name)
-    if bool(cfg.eval.get("full_math500", False)) or bool(cfg.eval.get("full_test", False)):
-        full_file = cfg.task.get("full_val_file")
-        if full_file is not None and str(full_file).lower() != "none":
-            suffix = "_math500" if task == "math" else "_kk_full"
-            return Path(str(full_file)), suffix
-    return Path(cfg.task.val_file), ""
-
-
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
 
-    task = str(cfg.task.name)
-    eval_path, split_suffix = _resolve_eval_path(cfg)
+    ws = WorkspacePaths.from_config(cfg)
+    task = TaskName(cfg.task.name)
+    tpl = PromptTemplate(cfg.task.template)
+
+    def _resolve_eval_file() -> tuple[Path, str]:
+        custom_val = cfg.eval.get("val_file")
+        if custom_val is not None and str(custom_val).lower() != "none":
+            p = Path(str(custom_val))
+            return p, f"_{p.stem}"
+        if bool(cfg.eval.get("full_math500", False)) or bool(cfg.eval.get("full_test", False)):
+            full_file = cfg.task.get("full_val_file")
+            if full_file is not None and str(full_file).lower() != "none":
+                suffix = "_math500" if task is TaskName.MATH else "_kk_full"
+                return Path(str(full_file)), suffix
+        return Path(str(cfg.task.val_file)), ""
+
+    eval_path, split_suffix = _resolve_eval_file()
     df = pd.read_parquet(eval_path)
     prompts = df["prompt_text"].tolist()
 
@@ -107,7 +106,7 @@ def main(cfg: DictConfig) -> None:
 
         n_samples = int(cfg.eval.n_samples)
         k = min(int(cfg.eval.pass_k), n_samples) if n_samples > 1 else 1
-        stop_strs, include_stop = stop_strings_for_template(str(cfg.task.template))
+        stop_strs, include_stop = stop_strings_for_template(tpl)
         sp = SamplingParams(
             n=n_samples,
             temperature=float(
@@ -125,15 +124,11 @@ def main(cfg: DictConfig) -> None:
             tmp_mask_ctx.cleanup()
 
     tag = (
-        Path(str(adapter_path)).parent.name + "_" + Path(str(adapter_path)).name
+        f"{Path(str(adapter_path)).parent.name}_{Path(str(adapter_path)).name}"
         if use_lora
         else "base"
     )
-    out_dir = (
-        Path(cfg.runs_root)
-        / "evals"
-        / f"{task}_{tag}{mask_suffix}{split_suffix}{tok_suffix}_n{n_samples}"
-    )
+    out_dir = ws.evals_dir / f"{task}_{tag}{mask_suffix}{split_suffix}{tok_suffix}_n{n_samples}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bucket_scores: dict[str, list[float]] = defaultdict(list)
@@ -150,7 +145,7 @@ def main(cfg: DictConfig) -> None:
         prompt_tok_ids = list(getattr(out, "prompt_token_ids", []) or [])
 
         for s_idx, cand in enumerate(out.outputs):
-            res = compute_score(task, cand.text, gt)
+            res = compute_score(task.value, cand.text, gt)
             score = res["score"]
             tok_len = len(cand.token_ids)
             mode = tag_failure_mode(
@@ -166,7 +161,7 @@ def main(cfg: DictConfig) -> None:
             else:
                 len_incorrect.append(tok_len)
             if s_idx == 0:
-                mode_counts[mode] += 1
+                mode_counts[mode.value] += 1
 
             rec_out = {
                 "prompt_id": info["prompt_id"],
@@ -177,7 +172,7 @@ def main(cfg: DictConfig) -> None:
                 "parse_ok": bool(res["parse_ok"]),
                 "completion_len": tok_len,
                 "stop_reason": str(cand.finish_reason),
-                "failure_mode": mode,
+                "failure_mode": mode.value,
             }
             if save_token_ids and s_idx == 0:
                 rec_out["prompt_token_ids"] = prompt_tok_ids
@@ -193,7 +188,7 @@ def main(cfg: DictConfig) -> None:
         bucket_counts["overall"].append((n_gen, correct_n))
 
     summary = {
-        "task": task,
+        "task": task.value,
         "val_file": str(eval_path),
         "adapter": str(adapter_path),
         "lora_mask": str(lora_mask) if has_mask else None,
@@ -217,8 +212,8 @@ def main(cfg: DictConfig) -> None:
     with (out_dir / "rollouts.jsonl").open("w", encoding="utf-8") as fh:
         for r in rows_out:
             fh.write(json.dumps(r) + "\n")
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"[eval_checkpoint] {json.dumps(summary, indent=2)}")
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    logger.info("Eval summary:\n%s", json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

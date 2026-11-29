@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import hydra
 from omegaconf import DictConfig
 
+from rlvr_analysis.config import CONFIGS_DIR, POST1_FIGURES_DIR, WorkspacePaths, get_logger
 from rlvr_analysis.plots.theme import apply_theme
 
+logger = get_logger(__name__)
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
     apply_theme()
-    out_dir = Path("experiments/post1_switch_vs_skill/figures")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    print(
-        f"[post1_figures] Theme initialized. Once runs complete in {cfg.runs_root}/, "
-        f"headline SVGs (fig1_hero.svg .. fig4_sft_replay.svg) will render to {out_dir}."
+    ws = WorkspacePaths.from_config(cfg)
+    POST1_FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    logger.info(
+        "Theme initialized. Once runs complete in %s/, headline SVGs will render to %s.",
+        ws.runs_root,
+        POST1_FIGURES_DIR,
     )
 
 

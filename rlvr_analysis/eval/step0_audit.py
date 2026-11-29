@@ -9,15 +9,26 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
+from collections import defaultdict
 
 import hydra
 import pandas as pd
 from omegaconf import DictConfig
 
+from rlvr_analysis.config import (
+    CONFIGS_DIR,
+    HF_KK_REPO,
+    HF_MATH500_REPO,
+    PromptTemplate,
+    TaskName,
+    WorkspacePaths,
+    get_logger,
+)
 from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt, stop_strings_for_template
 from rlvr_analysis.data.verifiers import compute_score
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
+
+logger = get_logger(__name__)
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -27,29 +38,27 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
-def _df_to_audit_items(df: pd.DataFrame) -> list[dict]:
-    return [
-        {
-            "prompt_id": row["extra_info"]["prompt_id"],
-            "question": row["extra_info"]["question"],
-            "difficulty": row["extra_info"]["difficulty"],
-            "ground_truth": row["reward_model"]["ground_truth"],
-        }
-        for _, row in df.iterrows()
-    ]
+def _load_eval_questions(task: TaskName, ws: WorkspacePaths) -> list[dict]:
+    def _df_items(df: pd.DataFrame) -> list[dict]:
+        return [
+            {
+                "prompt_id": row["extra_info"]["prompt_id"],
+                "question": row["extra_info"]["question"],
+                "difficulty": row["extra_info"]["difficulty"],
+                "ground_truth": row["reward_model"]["ground_truth"],
+            }
+            for _, row in df.iterrows()
+        ]
 
-
-def _load_eval_questions(task: str) -> list[dict]:
-    if task == "math":
-        path = Path("data/processed/math_val_200.parquet")
-        if path.exists():
-            return _df_to_audit_items(pd.read_parquet(path))
+    if task is TaskName.MATH:
+        if ws.math_val_200_file.exists():
+            return _df_items(pd.read_parquet(ws.math_val_200_file))
         from datasets import load_dataset
 
         from rlvr_analysis.data.build_math import level_to_bucket, stratify_math_500
         from rlvr_analysis.data.verifiers import extract_last_boxed
 
-        ds = list(load_dataset("HuggingFaceH4/MATH-500", split="test"))
+        ds = list(load_dataset(HF_MATH500_REPO, split="test"))
         sampled = stratify_math_500(ds, {"easy_l1_2": 50, "med_l3_4": 75, "hard_l5": 75}, seed=42)
         return [
             {
@@ -63,51 +72,42 @@ def _load_eval_questions(task: str) -> list[dict]:
             for i, r in enumerate(sampled)
         ]
 
-    # Official K-and-K/knights-and-knaves (200 core val prompts n=3..7 + 25 OOD n=8 saturation check)
-    kk_val_path = Path("data/processed/kk_val_200.parquet")
-    kk_full_path = Path("data/processed/kk_test_full.parquet")
-    if kk_val_path.exists():
-        items = _df_to_audit_items(pd.read_parquet(kk_val_path))
-        if kk_full_path.exists():
-            full_df = pd.read_parquet(kk_full_path)
+    if ws.kk_val_200_file.exists():
+        items = _df_items(pd.read_parquet(ws.kk_val_200_file))
+        if ws.kk_test_full_file.exists():
+            full_df = pd.read_parquet(ws.kk_test_full_file)
             n8_df = full_df[full_df["extra_info"].apply(lambda x: x.get("difficulty") == "n=8_ood")]
-            items.extend(_df_to_audit_items(n8_df.head(25)))
+            items.extend(_df_items(n8_df.head(25)))
         return items
 
-    from rlvr_analysis.data.build_kk import (
-        build_kk_split,
-        format_hf_kk_rows,
-        sample_hf_kk_by_n,
-    )
+    from rlvr_analysis.data.build_kk import build_kk_split, format_hf_kk_rows, sample_hf_kk_by_n
 
+    audit_counts = {3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25}
     try:
         from datasets import load_dataset
 
-        test_ds = load_dataset("K-and-K/knights-and-knaves", "test")
-        recs = sample_hf_kk_by_n(
-            test_ds,
-            counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25},
-            seed=9000,
+        test_ds = load_dataset(HF_KK_REPO, "test")
+        recs = sample_hf_kk_by_n(test_ds, counts_by_n=audit_counts, seed=9000)
+        df = format_hf_kk_rows(
+            recs, template=PromptTemplate.NO_TEMPLATE, use_one_shot_n2=False, split="audit"
         )
-        df = format_hf_kk_rows(recs, template="no_template", use_one_shot_n2=False, split="audit")
     except Exception:
         df, _ = build_kk_split(
-            counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25},
+            counts_by_n=audit_counts,
             seed=9000,
-            template="no_template",
+            template=PromptTemplate.NO_TEMPLATE,
             use_one_shot_n2=False,
             split="audit",
         )
-    return _df_to_audit_items(df)
+    return _df_items(df)
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
-    from collections import defaultdict
-
     from vllm import LLM, SamplingParams
 
-    out_dir = Path(cfg.runs_root) / "step0_audit"
+    ws = WorkspacePaths.from_config(cfg)
+    out_dir = ws.step0_audit_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     llm = LLM(
@@ -120,13 +120,15 @@ def main(cfg: DictConfig) -> None:
     summary_rows: list[dict] = []
     manual_md = ["# Gate 1 Manual Verifier Audit (15 Rollouts / Task)\n"]
 
-    for task in ("math", "kk"):
-        items = _load_eval_questions(task)
-        variants = [(tpl, False) for tpl in VALID_TEMPLATES]
-        if task == "kk":
-            variants.extend([(tpl, True) for tpl in ("no_template", "qwen_math")])
+    for task in (TaskName.MATH, TaskName.KK):
+        items = _load_eval_questions(task, ws)
+        variants: list[tuple[PromptTemplate, bool]] = [(tpl, False) for tpl in VALID_TEMPLATES]
+        if task is TaskName.KK:
+            variants.extend(
+                [(tpl, True) for tpl in (PromptTemplate.NO_TEMPLATE, PromptTemplate.QWEN_MATH)]
+            )
 
-        best_variant = None
+        best_variant: dict | None = None
         best_rollouts: list[dict] = []
 
         for template, one_shot in variants:
@@ -162,18 +164,17 @@ def main(cfg: DictConfig) -> None:
             logged: list[dict] = []
             for item, o1, o8 in zip(items, out_p1, out_p8, strict=True):
                 cand1 = o1.outputs[0]
-                res1 = compute_score(task, cand1.text, item["ground_truth"])
+                res1 = compute_score(task.value, cand1.text, item["ground_truth"])
                 c8 = sum(
                     1
                     for cand in o8.outputs
-                    if compute_score(task, cand.text, item["ground_truth"])["score"] >= 0.5
+                    if compute_score(task.value, cand.text, item["ground_truth"])["score"] >= 0.5
                 )
                 p8_val = pass_at_k(len(o8.outputs), c8, 8)
                 diff = str(item["difficulty"])
                 bucket_p1[diff].append(res1["score"])
                 bucket_p8[diff].append(p8_val)
 
-                # Keep Gate 1 headline pass@1 / pass@8 strictly on the 200-prompt core val (n<=7)
                 if diff != "n=8_ood":
                     p1_core.append(res1["score"])
                     parse_fails_core.append(0.0 if res1["parse_ok"] else 1.0)
@@ -200,8 +201,8 @@ def main(cfg: DictConfig) -> None:
                 )
 
             row = {
-                "task": task,
-                "template": template,
+                "task": task.value,
+                "template": template.value,
                 "one_shot_n2": one_shot,
                 "pass@1": round(sum(p1_core) / len(p1_core), 4),
                 "pass@8": round(sum(p8_core) / len(p8_core), 4),
@@ -215,7 +216,7 @@ def main(cfg: DictConfig) -> None:
                 },
             }
             summary_rows.append(row)
-            print(f"[step0_audit] {row}")
+            logger.info("Variant summary: %s", row)
 
             if row["parse_fail_rate"] < 0.15 and (
                 best_variant is None or row["pass@8"] > best_variant["pass@8"]
@@ -232,9 +233,11 @@ def main(cfg: DictConfig) -> None:
                 f"```text\n{sample['completion'][:1200]}\n```\n"
             )
 
-    (out_dir / "summary.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
-    (out_dir / "manual_check.md").write_text("\n".join(manual_md))
-    print(f"[step0_audit] Saved summary & manual check -> {out_dir}")
+    (out_dir / "summary.json").write_text(
+        json.dumps(summary_rows, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "manual_check.md").write_text("\n".join(manual_md), encoding="utf-8")
+    logger.info("Saved summary & manual check -> %s", out_dir)
 
 
 if __name__ == "__main__":

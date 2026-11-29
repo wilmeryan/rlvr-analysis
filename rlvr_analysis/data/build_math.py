@@ -12,14 +12,24 @@ import hydra
 import pandas as pd
 from omegaconf import DictConfig
 
+from rlvr_analysis.config import (
+    CONFIGS_DIR,
+    HF_MATH500_REPO,
+    HF_MATH_FALLBACK_REPO,
+    HF_MATH_PRIMARY_REPO,
+    PromptTemplate,
+    TaskName,
+    get_logger,
+)
 from rlvr_analysis.data.templates import build_prompt_messages, render_prompt
 from rlvr_analysis.data.verifiers import extract_last_boxed
+
+logger = get_logger(__name__)
 
 
 def level_to_bucket(level: str | int) -> str:
     """Map MATH level (1..5 or 'Level 1'..'Level 5') to 3-way difficulty bucket."""
-    lvl_str = str(level).strip()
-    digits = [int(ch) for ch in lvl_str if ch.isdigit()]
+    digits = [int(ch) for ch in str(level).strip() if ch.isdigit()]
     lvl_num = digits[-1] if digits else 3
     if lvl_num <= 2:
         return "easy_l1_2"
@@ -30,10 +40,11 @@ def level_to_bucket(level: str | int) -> str:
 
 def format_math_rows(
     records: list[dict],
-    template: str,
+    template: PromptTemplate | str,
     split: str,
 ) -> pd.DataFrame:
     """Convert raw MATH records into verl-compatible DataFrame rows."""
+    tpl = PromptTemplate(template)
     rows: list[dict] = []
     for idx, rec in enumerate(records):
         problem = str(rec["problem"]).strip()
@@ -43,14 +54,12 @@ def format_math_rows(
         answer = str(answer).strip()
         level = rec.get("level", "Level 3")
         bucket = level_to_bucket(level)
-        rendered = render_prompt(problem, task="math", template=template)
-        messages = build_prompt_messages(problem, task="math", template=template)
 
         rows.append(
             {
-                "data_source": "math",
-                "prompt": messages,
-                "prompt_text": rendered,
+                "data_source": TaskName.MATH.value,
+                "prompt": build_prompt_messages(problem, task=TaskName.MATH, template=tpl),
+                "prompt_text": render_prompt(problem, task=TaskName.MATH, template=tpl),
                 "ability": "math",
                 "reward_model": {
                     "style": "rule",
@@ -85,48 +94,44 @@ def stratify_math_500(
         pool = list(by_bucket[bucket])
         if len(pool) < target_n:
             raise ValueError(
-                f"Requested {target_n} examples for bucket '{bucket}', but only {len(pool)} available."
+                f"Requested {target_n} examples for bucket '{bucket}', only {len(pool)} available."
             )
         rng.shuffle(pool)
         selected.extend(pool[:target_n])
     return selected
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
     """Download Hendrycks MATH train + MATH-500 and write verl Parquets."""
     from datasets import load_dataset
 
-    template = str(cfg.task.template)
-    out_train = Path(cfg.task.train_file)
-    out_val = Path(cfg.task.val_file)
-    out_full = Path(cfg.task.full_val_file)
+    tpl = PromptTemplate(cfg.task.template)
+    out_train = Path(str(cfg.task.train_file))
+    out_val = Path(str(cfg.task.val_file))
+    out_full = Path(str(cfg.task.full_val_file))
     out_train.parent.mkdir(parents=True, exist_ok=True)
 
-    # Hendrycks MATH train (7,500)
     try:
-        train_ds = load_dataset("EleutherAI/hendrycks_math", "all", split="train")
+        train_ds = load_dataset(HF_MATH_PRIMARY_REPO, "all", split="train")
     except Exception:
-        train_ds = load_dataset("DigitalLearningGmbH/MATH-lighteval", split="train")
+        train_ds = load_dataset(HF_MATH_FALLBACK_REPO, split="train")
 
-    # Standard MATH-500 test set
-    math500_ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
-    math500_records = list(math500_ds)
-
+    math500_records = list(load_dataset(HF_MATH500_REPO, split="test"))
     strata = {k: int(v) for k, v in cfg.task.val_strata.items()}
     val200_records = stratify_math_500(math500_records, strata_counts=strata, seed=42)
 
-    train_df = format_math_rows(list(train_ds), template=template, split="train")
-    val200_df = format_math_rows(val200_records, template=template, split="val_200")
-    full500_df = format_math_rows(math500_records, template=template, split="math_500")
+    train_df = format_math_rows(list(train_ds), template=tpl, split="train")
+    val200_df = format_math_rows(val200_records, template=tpl, split="val_200")
+    full500_df = format_math_rows(math500_records, template=tpl, split="math_500")
 
     train_df.to_parquet(out_train, index=False)
     val200_df.to_parquet(out_val, index=False)
     full500_df.to_parquet(out_full, index=False)
 
-    print(f"[build_math] Wrote {len(train_df)} train prompts     -> {out_train}")
-    print(f"[build_math] Wrote {len(val200_df)} val_200 prompts   -> {out_val}")
-    print(f"[build_math] Wrote {len(full500_df)} math_500 prompts -> {out_full}")
+    logger.info("Wrote %d train prompts -> %s", len(train_df), out_train)
+    logger.info("Wrote %d val_200 prompts -> %s", len(val200_df), out_val)
+    logger.info("Wrote %d math_500 prompts -> %s", len(full500_df), out_full)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,16 @@
-"""Prompt templates for Step-0 template audit and locked training/eval builds.
-
-Supports:
-- `no_template`: Plain Question/Answer completion (minimal prior disruption on Base models).
-- `qwen_math`: Standard Qwen chat-style math/logic prompt.
-- `r1_think`: DeepSeek-R1-Zero <think>...</think><answer>...</answer> prompt.
-"""
+"""Prompt templates and stop-string specs for Base-model RLVR training and evaluation."""
 
 from __future__ import annotations
 
-VALID_TEMPLATES = ("no_template", "qwen_math", "r1_think")
+from rlvr_analysis.config import (
+    ENDOFTEXT_TOKEN,
+    IM_END_TOKEN,
+    IM_START_TOKEN,
+    PromptTemplate,
+    TaskName,
+)
+
+VALID_TEMPLATES: tuple[PromptTemplate, ...] = tuple(PromptTemplate)
 
 MATH_INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
 
@@ -37,40 +39,34 @@ KK_ONE_SHOT_N2 = (
 )
 
 
-def _validate_task_and_template(task: str, template: str) -> None:
-    if template not in VALID_TEMPLATES:
-        raise ValueError(f"Unknown template '{template}'. Expected one of {VALID_TEMPLATES}.")
-    if task not in ("math", "kk"):
-        raise ValueError(f"Unknown task '{task}'. Expected 'math' or 'kk'.")
-
-
 def render_prompt(
     question: str,
-    task: str,
-    template: str = "qwen_math",
+    task: TaskName | str,
+    template: PromptTemplate | str = PromptTemplate.QWEN_MATH,
     use_one_shot_n2: bool = False,
 ) -> str:
     """Render an exact raw prompt string for vLLM evaluation (`df["prompt_text"]`)."""
-    _validate_task_and_template(task, template)
+    t_name = TaskName(task)
+    tpl = PromptTemplate(template)
 
     body = question.strip()
-    if task == "kk" and use_one_shot_n2:
+    if t_name is TaskName.KK and use_one_shot_n2:
         body = f"{KK_ONE_SHOT_N2}{body}"
 
-    instruction = MATH_INSTRUCTION if task == "math" else KK_INSTRUCTION
+    instruction = MATH_INSTRUCTION if t_name is TaskName.MATH else KK_INSTRUCTION
 
-    if template == "no_template":
+    if tpl is PromptTemplate.NO_TEMPLATE:
         return f"{instruction}\n\nQuestion: {body}\nAnswer:"
 
-    if template == "qwen_math":
+    if tpl is PromptTemplate.QWEN_MATH:
         return (
-            f"<|im_start|>system\n{instruction}<|im_end|>\n"
-            f"<|im_start|>user\n{body}<|im_end|>\n"
-            "<|im_start|>assistant\n"
+            f"{IM_START_TOKEN}system\n{instruction}{IM_END_TOKEN}\n"
+            f"{IM_START_TOKEN}user\n{body}{IM_END_TOKEN}\n"
+            f"{IM_START_TOKEN}assistant\n"
         )
 
-    # r1_think
-    if task == "math":
+    # PromptTemplate.R1_THINK
+    if t_name is TaskName.MATH:
         r1_sys = (
             "A conversation between User and Assistant. The User asks a question, "
             "and the Assistant solves it. The Assistant first thinks about the reasoning "
@@ -89,25 +85,19 @@ def render_prompt(
 
 def build_prompt_messages(
     question: str,
-    task: str,
-    template: str = "qwen_math",
+    task: TaskName | str,
+    template: PromptTemplate | str = PromptTemplate.QWEN_MATH,
     use_one_shot_n2: bool = False,
 ) -> list[dict[str, str]]:
-    """Build structured chat messages for `verl` `RLHFDataset` (`df["prompt"]`).
+    """Build structured chat messages for `verl` `RLHFDataset` (`df["prompt"]`)."""
+    t_name = TaskName(task)
+    tpl = PromptTemplate(template)
 
-    - For `qwen_math`, returns structured `system` + `user` messages so Qwen3's native
-      `apply_chat_template(..., add_generation_prompt=True)` renders the exact same token
-      sequence as `render_prompt(..., template="qwen_math")` without double ChatML wrapping.
-    - For `no_template` and `r1_think`, returns a single message containing `render_prompt(...)`,
-      paired with `prepare_verl_model_dir`'s passthrough `chat_template`.
-    """
-    _validate_task_and_template(task, template)
-
-    if template == "qwen_math":
+    if tpl is PromptTemplate.QWEN_MATH:
         body = question.strip()
-        if task == "kk" and use_one_shot_n2:
+        if t_name is TaskName.KK and use_one_shot_n2:
             body = f"{KK_ONE_SHOT_N2}{body}"
-        instruction = MATH_INSTRUCTION if task == "math" else KK_INSTRUCTION
+        instruction = MATH_INSTRUCTION if t_name is TaskName.MATH else KK_INSTRUCTION
         return [
             {"role": "system", "content": instruction},
             {"role": "user", "content": body},
@@ -118,20 +108,19 @@ def build_prompt_messages(
             "role": "user",
             "content": render_prompt(
                 question,
-                task=task,
-                template=template,
+                task=t_name,
+                template=tpl,
                 use_one_shot_n2=use_one_shot_n2,
             ),
         }
     ]
 
 
-def stop_strings_for_template(template: str) -> tuple[list[str], bool]:
+def stop_strings_for_template(template: PromptTemplate | str) -> tuple[list[str], bool]:
     """Return `(stop_strings, include_stop_str_in_output)` for Base-model vLLM generation."""
-    if template not in VALID_TEMPLATES:
-        raise ValueError(f"Unknown template '{template}'. Expected one of {VALID_TEMPLATES}.")
-    if template == "qwen_math":
-        return ["<|im_end|>", "<|endoftext|>", "<|im_start|>"], False
-    if template == "r1_think":
-        return ["</answer>", "<|im_end|>", "<|endoftext|>"], True
-    return ["<|endoftext|>", "<|im_end|>", "\nQuestion:"], False
+    tpl = PromptTemplate(template)
+    if tpl is PromptTemplate.QWEN_MATH:
+        return [IM_END_TOKEN, ENDOFTEXT_TOKEN, IM_START_TOKEN], False
+    if tpl is PromptTemplate.R1_THINK:
+        return ["</answer>", IM_END_TOKEN, ENDOFTEXT_TOKEN], True
+    return [ENDOFTEXT_TOKEN, IM_END_TOKEN, "\nQuestion:"], False

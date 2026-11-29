@@ -714,3 +714,72 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
     assert mrow["reward_by_difficulty"] == {"n=3": 1.0, "n=7_ood": 0.0}
     assert mrow["kl_sampler_learner"] == 0.0042
     assert mrow["grad_norm"] == 0.88
+
+
+def test_central_config_enums_paths_and_env_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rlvr_analysis.config import (
+        EnvSettings,
+        FailureMode,
+        PromptTemplate,
+        ReplayMode,
+        TaskName,
+        WorkspacePaths,
+    )
+
+    assert f"{ReplayMode.LAST_WINDOW}" == "last_window"
+    assert PromptTemplate("qwen_math") is PromptTemplate.QWEN_MATH
+    assert TaskName("kk") is TaskName.KK
+    assert FailureMode.DOOM_LOOP == "doom_loop"
+    with pytest.raises(ValueError, match="invalid_mode"):
+        ReplayMode("invalid_mode")
+
+    ws = WorkspacePaths(runs_root=tmp_path / "runs", artifacts_root=tmp_path / "artifacts")
+    rp = ws.run("post1_kk_r32_s1")
+    assert rp.checkpoints_dir == tmp_path / "runs" / "post1_kk_r32_s1" / "checkpoints"
+    assert rp.step0_dir == rp.checkpoints_dir / "step_0"
+    assert rp.step_ckpt_dir(50) == rp.checkpoints_dir / "step_50"
+    assert rp.rollouts_train_dir == rp.root / "rollouts_train"
+    assert rp.lora_stats_file == rp.root / "lora_stats.jsonl"
+    assert rp.metrics_file == rp.root / "metrics.jsonl"
+    assert rp.train_log_file == rp.root / "train.log"
+    assert rp.done_file == rp.root / "DONE"
+    assert ws.model_views_dir == tmp_path / "artifacts" / "model_views"
+
+    for key in (
+        "WANDB_API_KEY",
+        "WANDB_ENTITY",
+        "WANDB_PROJECT",
+        "HF_TOKEN",
+        "HF_BACKUP_REPO",
+        "HF_SYNC_ENABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "WANDB_API_KEY=\n"
+        "WANDB_ENTITY=test-org\n"
+        "WANDB_PROJECT=\n"
+        "HF_BACKUP_REPO=test-org/rlvr-backup\n"
+        "HF_SYNC_ENABLED=0\n",
+        encoding="utf-8",
+    )
+    settings = EnvSettings()
+    assert settings.wandb_api_key is None
+    assert settings.wandb_entity == "test-org"
+    assert settings.wandb_project == "rlvr-analysis"
+    assert settings.hf_backup_repo == "test-org/rlvr-backup"
+    assert settings.hf_sync_enabled is False
+    assert settings.resolve_hf_sync_enabled(True) is True
+
+    wb_env = settings.build_wandb_env(
+        exp_group="post1_kk_r32",
+        tags=["post1", "kk"],
+        run_id="abcd1234",
+    )
+    assert wb_env["WANDB_PROJECT"] == "rlvr-analysis"
+    assert wb_env["WANDB_ENTITY"] == "test-org"
+    assert wb_env["WANDB_RUN_ID"] == "abcd1234"
+    assert "WANDB_API_KEY" not in wb_env

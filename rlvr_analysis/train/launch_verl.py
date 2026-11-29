@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gzip
 import json
-import os
 import secrets
 import shlex
 import shutil
@@ -17,41 +16,36 @@ from typing import Any
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
+from rlvr_analysis.config import (
+    CONFIGS_DIR,
+    ENDOFTEXT_TOKEN,
+    IM_END_TOKEN,
+    PASSTHROUGH_CHAT_TEMPLATE,
+    SYNC_SCRIPT_FILE,
+    VERIFIER_FILE,
+    AlgoName,
+    EnvSettings,
+    PromptTemplate,
+    RunPaths,
+    WorkspacePaths,
+    get_logger,
+)
 from rlvr_analysis.train.init_lora import validate_lora_targets
 from rlvr_analysis.train.telemetry import (
     archive_and_prune_checkpoints,
     build_rollout_metrics_jsonl,
 )
 
-PASSTHROUGH_CHAT_TEMPLATE = "{{ messages[0]['content'] }}"
-
-
-def _find_special_token_id(tok_cfg: dict[str, Any], token_str: str) -> int | None:
-    decoder = tok_cfg.get("added_tokens_decoder", {})
-    if isinstance(decoder, dict):
-        for tid_str, meta in decoder.items():
-            if isinstance(meta, dict) and meta.get("content") == token_str:
-                try:
-                    return int(tid_str)
-                except ValueError:
-                    continue
-    return None
+logger = get_logger(__name__)
 
 
 def prepare_verl_model_dir(
     hf_path: str | Path,
-    template: str,
+    template: PromptTemplate | str,
     view_root: Path,
 ) -> Path:
-    """Create a zero-copy symlink model directory with Base-model EOS & template alignment for verl.
-
-    1. Sets `eos_token_id` in `generation_config.json` to include `<|im_end|>` (`151645`) alongside
-       `<|endoftext|>` (`151643`), matching `Qwen/Qwen3-8B` so `Qwen3-*-Base` terminates at turn end
-       during vLLM rollouts instead of hallucinating extra `<|im_start|>user` turns up to `2048`.
-    2. For raw templates (`no_template`, `r1_think`), sets a verbatim passthrough `chat_template` in
-       `tokenizer_config.json` so `verl`'s `RLHFDataset.apply_chat_template` never wraps ChatML tags
-       around raw prompts.
-    """
+    """Create a zero-copy symlink model directory with Base-model EOS & template alignment for verl."""
+    tpl = PromptTemplate(template)
     candidate = Path(hf_path)
     if candidate.is_dir():
         src_dir = candidate.resolve()
@@ -60,8 +54,18 @@ def prepare_verl_model_dir(
 
         src_dir = Path(snapshot_download(repo_id=str(hf_path))).resolve()
 
+    def _find_special_id(tok_decoder: Any, token_str: str) -> int | None:
+        if isinstance(tok_decoder, dict):
+            for tid_str, meta in tok_decoder.items():
+                if isinstance(meta, dict) and meta.get("content") == token_str:
+                    try:
+                        return int(tid_str)
+                    except ValueError:
+                        continue
+        return None
+
     slug = str(hf_path).strip("/").replace("/", "__")
-    view_dir = (view_root / f"{slug}__{template}").resolve()
+    view_dir = (view_root / f"{slug}__{tpl}").resolve()
     view_dir.mkdir(parents=True, exist_ok=True)
 
     patched_names = {"generation_config.json", "tokenizer_config.json"}
@@ -82,7 +86,7 @@ def prepare_verl_model_dir(
     tok_cfg: dict[str, Any] = (
         json.loads(tok_src.read_text(encoding="utf-8")) if tok_src.exists() else {}
     )
-    if template in ("no_template", "r1_think"):
+    if tpl in (PromptTemplate.NO_TEMPLATE, PromptTemplate.R1_THINK):
         tok_cfg["chat_template"] = PASSTHROUGH_CHAT_TEMPLATE
     tok_dst = view_dir / "tokenizer_config.json"
     if tok_dst.is_symlink():
@@ -99,8 +103,9 @@ def prepare_verl_model_dir(
         json.loads(gen_src.read_text(encoding="utf-8")) if gen_src.exists() else {}
     )
 
-    im_end_id = _find_special_token_id(tok_cfg, "<|im_end|>")
-    eot_id = _find_special_token_id(tok_cfg, "<|endoftext|>")
+    decoder = tok_cfg.get("added_tokens_decoder", {})
+    im_end_id = _find_special_id(decoder, IM_END_TOKEN)
+    eot_id = _find_special_id(decoder, ENDOFTEXT_TOKEN)
     raw_existing = gen_cfg.get("eos_token_id", model_cfg.get("eos_token_id"))
     existing_ids: list[int] = []
     if isinstance(raw_existing, int):
@@ -126,8 +131,8 @@ def prepare_verl_model_dir(
 
 def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
     """Hard-fail before spending GPU credits if any locked Post 1 invariant is violated."""
-    if cfg.algo.name != "dr_grpo":
-        raise ValueError(f"launch_verl.py expects algo=dr_grpo, got '{cfg.algo.name}'.")
+    if str(cfg.algo.name) != AlgoName.DR_GRPO.value:
+        raise ValueError(f"launch_verl.py expects algo={AlgoName.DR_GRPO}, got '{cfg.algo.name}'.")
     if cfg.algo.adv_estimator != "grpo":
         raise ValueError(f"adv_estimator must be 'grpo', got '{cfg.algo.adv_estimator}'.")
     if bool(cfg.algo.norm_adv_by_std_in_grpo):
@@ -148,37 +153,36 @@ def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
     validate_lora_targets(list(cfg.lora.target_modules))
 
 
-def get_or_create_wandb_id(run_dir: Path) -> str:
+def get_or_create_wandb_id(run_dir: Path | RunPaths) -> str:
     """Persist a stable W&B run ID so Vast.ai auto-resume continues the exact same W&B run."""
-    id_file = run_dir / "wandb_id.txt"
-    if id_file.exists():
-        return id_file.read_text().strip()
+    paths = run_dir if isinstance(run_dir, RunPaths) else RunPaths(run_dir)
+    if paths.wandb_id_file.exists():
+        return paths.wandb_id_file.read_text(encoding="utf-8").strip()
     run_id = secrets.token_hex(4)
-    id_file.write_text(run_id + "\n")
+    paths.wandb_id_file.write_text(run_id + "\n", encoding="utf-8")
     return run_id
 
 
 def build_verl_command(
     cfg: DictConfig,
-    run_dir: Path,
+    run_dir: Path | RunPaths,
     model_path_override: str | Path | None = None,
+    env_settings: EnvSettings | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Translate resolved Hydra config into exact `python -m verl.trainer.main_ppo` CLI args + env."""
     assert_dr_grpo_invariants(cfg)
 
-    verifier_path = str(Path("rlvr_analysis/data/verifiers.py").resolve())
-    ckpt_dir = run_dir / "checkpoints"
-    rollout_train_dir = run_dir / "rollouts_train"
-    rollout_eval_dir = run_dir / "rollouts_eval"
+    paths = run_dir if isinstance(run_dir, RunPaths) else RunPaths(run_dir)
+    settings = env_settings or EnvSettings()
     effective_model_path = (
         str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
     )
 
-    # Strictly on-policy: 1 optimizer update per rollout batch
-    # ppo_mini_batch_size equals train_batch_size (prompts_per_step)
     prompts_per_step = int(cfg.algo.prompts_per_step)
     target_modules_str = "[" + ",".join(str(m) for m in cfg.lora.target_modules) + "]"
-    logger_list = "['console','wandb']" if bool(cfg.logging.use_wandb) else "['console']"
+    use_wandb = bool(cfg.logging.use_wandb)
+    logger_list = "['console','wandb']" if use_wandb else "['console']"
+    wandb_project = settings.resolve_wandb_project(cfg.logging.get("wandb_project"))
 
     cmd = [
         sys.executable,
@@ -233,7 +237,7 @@ def build_verl_command(
         f"actor_rollout_ref.rollout.val_kwargs.top_p={cfg.eval.top_p}",
         f"actor_rollout_ref.rollout.val_kwargs.n={cfg.eval.n_samples}",
         # Custom binary 0/1 rule verifier
-        f"custom_reward_function.path={verifier_path}",
+        f"custom_reward_function.path={VERIFIER_FILE}",
         "custom_reward_function.name=compute_score",
         # Trainer, logging, checkpoints & rollout archiving
         f"trainer.nnodes={cfg.infra.nnodes}",
@@ -243,23 +247,24 @@ def build_verl_command(
         f"trainer.save_freq={cfg.task.save_freq}",
         "trainer.val_before_train=True",
         f"trainer.resume_mode={cfg.infra.resume_mode}",
-        f"trainer.default_local_dir={ckpt_dir}",
-        f"trainer.rollout_data_dir={rollout_train_dir}",
-        f"trainer.validation_data_dir={rollout_eval_dir}",
+        f"trainer.default_local_dir={paths.checkpoints_dir}",
+        f"trainer.rollout_data_dir={paths.rollouts_train_dir}",
+        f"trainer.validation_data_dir={paths.rollouts_eval_dir}",
         f"trainer.logger={logger_list}",
-        f"trainer.project_name={cfg.logging.wandb_project}",
+        f"trainer.project_name={wandb_project}",
         f"trainer.experiment_name={cfg.exp_name}",
     ]
 
-    env_updates: dict[str, str] = {}
-    if bool(cfg.logging.use_wandb):
-        env_updates["WANDB_PROJECT"] = str(cfg.logging.wandb_project)
-        env_updates["WANDB_RUN_GROUP"] = str(cfg.exp_group)
-        env_updates["WANDB_TAGS"] = ",".join(str(t) for t in cfg.logging.tags)
-        env_updates["WANDB_RESUME"] = "allow"
-        if cfg.logging.wandb_entity:
-            env_updates["WANDB_ENTITY"] = str(cfg.logging.wandb_entity)
-
+    env_updates = (
+        settings.build_wandb_env(
+            exp_group=str(cfg.exp_group),
+            tags=[str(t) for t in cfg.logging.tags],
+            cfg_project=cfg.logging.get("wandb_project"),
+            cfg_entity=cfg.logging.get("wandb_entity"),
+        )
+        if use_wandb
+        else {}
+    )
     return cmd, env_updates
 
 
@@ -277,56 +282,33 @@ def compress_train_rollouts(rollout_dir: Path) -> int:
     return compressed
 
 
-def prune_optimizer_shards(ckpt_dir: Path, milestone_steps: set[int]) -> None:
-    """Keep lightweight PEFT lora_adapter directories at milestones; keep optimizer only in latest/."""
-    lora_stats_path = ckpt_dir.parent / "lora_stats.jsonl"
-    archive_and_prune_checkpoints(
-        ckpt_dir=ckpt_dir,
-        milestone_steps=milestone_steps,
-        lora_stats_path=lora_stats_path,
-        is_final=True,
-    )
-
-
-def _git_commit() -> str:
-    try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    except Exception:
-        return "untracked"
-
-
 def _run_with_tee_and_watcher(
     cmd: list[str],
     env: dict[str, str],
-    run_dir: Path,
+    paths: RunPaths,
     milestones: set[int],
     poll_interval_sec: float = 15.0,
 ) -> int:
     """Stream verl stdout+stderr to both console and `train.log` while pruning old FSDP shards live."""
-    ckpt_dir = run_dir / "checkpoints"
-    lora_stats_path = run_dir / "lora_stats.jsonl"
-    train_log_path = run_dir / "train.log"
     stop_event = threading.Event()
 
     def _watcher() -> None:
         while not stop_event.wait(poll_interval_sec):
             try:
                 archive_and_prune_checkpoints(
-                    ckpt_dir=ckpt_dir,
+                    ckpt_dir=paths.checkpoints_dir,
                     milestone_steps=milestones,
-                    lora_stats_path=lora_stats_path,
+                    lora_stats_path=paths.lora_stats_file,
                     is_final=False,
                 )
             except Exception as exc:
-                print(
-                    f"[launch_verl] Warning: live checkpoint watcher error: {exc}", file=sys.stderr
-                )
+                logger.warning("Live checkpoint watcher error: %s", exc)
 
     watcher = threading.Thread(target=_watcher, daemon=True)
     watcher.start()
     rc = 1
     try:
-        with train_log_path.open("a", encoding="utf-8") as log_fh:
+        with paths.train_log_file.open("a", encoding="utf-8") as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 env=env,
@@ -351,74 +333,90 @@ def _run_with_tee_and_watcher(
     return rc
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
-    run_dir = Path(cfg.runs_root) / str(cfg.exp_name)
+    ws = WorkspacePaths.from_config(cfg)
+    paths = ws.run(str(cfg.exp_name))
+    settings = EnvSettings()
 
     if bool(cfg.dry_run):
-        cmd, env_updates = build_verl_command(cfg, run_dir)
-        print("=== DRY RUN (verl command) ===")
-        for k, v in env_updates.items():
-            print(f"export {k}={shlex.quote(v)}")
-        print(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
+        cmd, env_updates = build_verl_command(cfg, paths, env_settings=settings)
+        lines = ["=== DRY RUN (verl command) ==="]
+        lines.extend(f"export {k}={shlex.quote(v)}" for k, v in env_updates.items())
+        lines.append(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
+        sys.stdout.write("\n".join(lines) + "\n")
         return
 
     view_dir = prepare_verl_model_dir(
         hf_path=str(cfg.model.hf_path),
-        template=str(cfg.task.template),
-        view_root=Path(cfg.artifacts_root) / "model_views",
+        template=PromptTemplate(cfg.task.template),
+        view_root=ws.model_views_dir,
     )
-    cmd, env_updates = build_verl_command(cfg, run_dir, model_path_override=view_dir)
+    cmd, env_updates = build_verl_command(
+        cfg,
+        paths,
+        model_path_override=view_dir,
+        env_settings=settings,
+    )
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "config_resolved.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
-    (run_dir / "git_commit.txt").write_text(_git_commit() + "\n")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.config_resolved_file.write_text(OmegaConf.to_yaml(cfg, resolve=True), encoding="utf-8")
+    try:
+        git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        git_sha = "untracked"
+    paths.git_commit_file.write_text(git_sha + "\n", encoding="utf-8")
 
-    # Ensure deterministic Step-0 A_0 exists and is archived into checkpoints/step_0/
-    init_adapter = Path(cfg.lora.init_adapter_dir)
+    init_adapter = Path(str(cfg.lora.init_adapter_dir))
     if not (init_adapter / "adapter_model.safetensors").exists():
         raise FileNotFoundError(
             f"Missing Step-0 A_0 adapter at {init_adapter}. Run `make init-lora` first."
         )
-    step0_dst = run_dir / "checkpoints" / "step_0"
-    if not step0_dst.exists():
-        shutil.copytree(init_adapter, step0_dst)
+    if not paths.step0_dir.exists():
+        shutil.copytree(init_adapter, paths.step0_dir)
 
     if bool(cfg.logging.use_wandb):
-        env_updates["WANDB_RUN_ID"] = get_or_create_wandb_id(run_dir)
+        env_updates["WANDB_RUN_ID"] = get_or_create_wandb_id(paths)
 
-    env = os.environ.copy()
-    env.update(env_updates)
-
+    env = settings.build_subprocess_env(env_updates)
     milestones = {int(s) for s in cfg.task.milestone_steps}
-    print(f"[launch_verl] Starting {cfg.exp_name} (run_dir={run_dir})")
+    logger.info("Starting %s (run_dir=%s)", cfg.exp_name, paths.root)
     exit_code = 0
     try:
-        _run_with_tee_and_watcher(cmd=cmd, env=env, run_dir=run_dir, milestones=milestones)
+        _run_with_tee_and_watcher(cmd=cmd, env=env, paths=paths, milestones=milestones)
     except subprocess.CalledProcessError as exc:
         exit_code = exc.returncode
         raise
     finally:
-        n_gz = compress_train_rollouts(run_dir / "rollouts_train")
+        n_gz = compress_train_rollouts(paths.rollouts_train_dir)
         n_metrics = build_rollout_metrics_jsonl(
-            rollout_train_dir=run_dir / "rollouts_train",
-            out_metrics_path=run_dir / "metrics.jsonl",
-            train_log_path=run_dir / "train.log",
+            rollout_train_dir=paths.rollouts_train_dir,
+            out_metrics_path=paths.metrics_file,
+            train_log_path=paths.train_log_file,
             group_size=int(cfg.algo.group_size),
         )
-        print(
-            f"[launch_verl] Gzipped {n_gz} rollout file(s); wrote {n_metrics} step(s) to metrics.jsonl."
+        logger.info(
+            "Gzipped %d rollout file(s); wrote %d step(s) to %s.",
+            n_gz,
+            n_metrics,
+            paths.metrics_file,
         )
         archive_and_prune_checkpoints(
-            ckpt_dir=run_dir / "checkpoints",
+            ckpt_dir=paths.checkpoints_dir,
             milestone_steps=milestones,
-            lora_stats_path=run_dir / "lora_stats.jsonl",
+            lora_stats_path=paths.lora_stats_file,
             is_final=(exit_code == 0),
         )
         if exit_code == 0:
-            (run_dir / "DONE").write_text("ok\n")
-        if str(cfg.logging.hf_sync_enabled) == "1" and cfg.logging.hf_backup_repo:
-            subprocess.run(["bash", "scripts/sync_hf.sh", "push", str(run_dir)], check=False)
+            paths.done_file.write_text("ok\n", encoding="utf-8")
+        if settings.resolve_hf_sync_enabled(cfg.logging.get("hf_sync_enabled")) and (
+            settings.resolve_hf_backup_repo(cfg.logging.get("hf_backup_repo"))
+        ):
+            subprocess.run(
+                ["bash", str(SYNC_SCRIPT_FILE), "push", str(paths.root)],
+                env=env,
+                check=False,
+            )
 
 
 if __name__ == "__main__":

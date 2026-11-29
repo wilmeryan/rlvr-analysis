@@ -18,6 +18,8 @@ from typing import Any
 
 import numpy as np
 
+from rlvr_analysis.config import ATTN_LORA_MODULES, MLP_LORA_MODULES, LoraMaskKind
+
 _LORA_KEY_RE = re.compile(r"^(?P<prefix>.+?)\.lora_(?P<ab>[AB])(?:\.[^.]+)?\.weight$")
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(?P<layer>\d+)(?:\.|$)")
 _KK_N_RE = re.compile(r"You meet (\d+) inhabitants:", flags=re.IGNORECASE)
@@ -75,10 +77,8 @@ def save_safetensors_numpy(
         arr_f32 = np.asarray(tensors[name], dtype=np.float32)
         if dtype == "BF16":
             u32 = arr_f32.view("<u4")
-            # Round-to-nearest-even conversion from FP32 to BF16
             rounding = 0x7FFF + ((u32 >> 16) & 1)
-            bf16 = ((u32 + rounding) >> 16).astype("<u2")
-            raw = bf16.tobytes()
+            raw = ((u32 + rounding) >> 16).astype("<u2").tobytes()
         elif dtype == "F16":
             raw = arr_f32.astype("<f2").tobytes()
         elif dtype == "F32":
@@ -92,7 +92,6 @@ def save_safetensors_numpy(
         offset = end
 
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    # Pad header to 8-byte alignment per safetensors spec
     pad_len = (8 - (len(header_bytes) % 8)) % 8
     header_bytes += b" " * pad_len
 
@@ -118,11 +117,7 @@ def compute_lora_step_stats(
     stepk_dir: Path,
     step: int,
 ) -> list[dict[str, Any]]:
-    """Compute per-(layer, module) LoRA rotation, norm, and exact low-rank SVD telemetry.
-
-    Uses thin QR + r x r SVD on R_B @ R_A^T so computing exact singular values of (alpha/r) B @ A
-    across all 252 Qwen3-8B modules takes ~50 ms without materializing dense d_out x d_in matrices.
-    """
+    """Compute per-(layer, module) LoRA rotation, norm, and exact low-rank SVD telemetry."""
     cfg_path = stepk_dir / "adapter_config.json"
     if not cfg_path.exists():
         cfg_path = step0_dir / "adapter_config.json"
@@ -143,9 +138,9 @@ def compute_lora_step_stats(
             or "A" not in t0[prefix]
         ):
             continue
-        a0 = t0[prefix]["A"]  # (r, d_in)
-        ak = tk[prefix]["A"]  # (r, d_in)
-        bk = tk[prefix]["B"]  # (d_out, r)
+        a0 = t0[prefix]["A"]
+        ak = tk[prefix]["A"]
+        bk = tk[prefix]["B"]
 
         layer_m = _LAYER_RE.search(prefix)
         layer = int(layer_m.group("layer")) if layer_m else -1
@@ -157,7 +152,6 @@ def compute_lora_step_stats(
         norm_a_delta = float(np.linalg.norm(ak - a0))
         cos_a_a0 = float(np.sum(ak * a0) / max(norm_a * norm_a0, 1e-12))
 
-        # Fraction of A_k's Frobenius energy still lying inside Step-0's random subspace span(A_0)
         if norm_a0 > 0.0 and norm_a > 0.0:
             q0, _ = np.linalg.qr(a0.T, mode="reduced")
             proj_energy = float(np.sum((q0.T @ ak.T) ** 2))
@@ -217,10 +211,8 @@ def append_lora_stats_if_missing(
         with lora_stats_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if line.strip():
-                    try:
+                    with contextlib.suppress(Exception):
                         logged_steps.add(int(json.loads(line)["step"]))
-                    except Exception:
-                        continue
     if int(step) in logged_steps:
         return False
 
@@ -240,27 +232,15 @@ def archive_and_prune_checkpoints(
     lora_stats_path: Path | None = None,
     is_final: bool = False,
 ) -> list[int]:
-    """Archive milestone PEFT adapters, log LoRA stats, and bound FSDP/optimizer disk usage.
-
-    - When `is_final=False` (live mid-run watcher): only processes `global_step_k` directories
-      strictly older than the newest `global_step_max`, so an in-progress checkpoint save is
-      never raced, and `global_step_max` remains intact for `verl` `resume_mode=auto`.
-    - When `is_final=True` (clean run completion): processes all `global_step_*`, archives
-      milestone adapters (`checkpoints/step_{k}`), strips old FSDP/optimizer dirs, and moves the
-      newest full checkpoint (with optimizer state) to overwritten `checkpoints/latest/`.
-    """
+    """Archive milestone PEFT adapters, log LoRA stats, and bound FSDP/optimizer disk usage."""
     if not ckpt_dir.exists():
         return []
 
     step_pairs: list[tuple[int, Path]] = []
     for d in ckpt_dir.glob("global_step_*"):
-        if not d.is_dir():
-            continue
-        try:
-            s = int(d.name.replace("global_step_", ""))
-            step_pairs.append((s, d))
-        except ValueError:
-            continue
+        if d.is_dir():
+            with contextlib.suppress(ValueError):
+                step_pairs.append((int(d.name.replace("global_step_", "")), d))
 
     if not step_pairs:
         return []
@@ -281,7 +261,6 @@ def archive_and_prune_checkpoints(
                 if not dst.exists():
                     shutil.copytree(adapter_src, dst)
         processed.append(step)
-
         if step < max_step:
             shutil.rmtree(step_dir, ignore_errors=True)
 
@@ -293,7 +272,6 @@ def archive_and_prune_checkpoints(
             shutil.rmtree(latest_dir, ignore_errors=True)
         shutil.move(str(max_dir), str(latest_dir))
     elif not is_final and max_dir.exists():
-        # Log stats & copy milestone for max_step only if its adapter_config.json is already written
         max_adapter = max_dir / "actor" / "lora_adapter"
         if (max_adapter / "adapter_config.json").exists() and (
             max_adapter / "adapter_model.safetensors"
@@ -424,7 +402,6 @@ def build_rollout_metrics_jsonl(
             if diff != "unknown":
                 by_diff_scores[diff].append(score)
 
-        # Group-level zero-variance diagnostics (group by prompt if repeated, else chunk by group_size)
         groups = [g for g in by_prompt_scores.values() if len(g) >= 2]
         if not groups and group_size >= 2 and len(scores) >= group_size:
             groups = [
@@ -437,9 +414,7 @@ def build_rollout_metrics_jsonl(
             all_one = sum(1 for g in groups if all(s >= 0.5 for s in g)) / len(groups)
             zero_var = all_zero + all_one
         else:
-            all_zero = 0.0
-            all_one = 0.0
-            zero_var = 0.0
+            all_zero = all_one = zero_var = 0.0
 
         row: dict[str, Any] = {
             "step": step,
@@ -460,7 +435,6 @@ def build_rollout_metrics_jsonl(
             }
         if step in log_scalars:
             row.update(log_scalars[step])
-
         metrics_rows.append(row)
 
     metrics_rows.sort(key=lambda r: r["step"])
@@ -472,12 +446,7 @@ def build_rollout_metrics_jsonl(
 
 
 def compare_lora_checkpoints(ckpt_a: Path, ckpt_b: Path) -> list[dict[str, Any]]:
-    """Compute exact per-(layer, module) cos(ΔW_a, ΔW_b) and read-subspace overlap in O(r_a r_b d).
-
-    Uses the cyclic trace identity `<B_a A_a, B_b A_b>_F = sum((B_a^T B_b) * (A_a A_b^T))` so
-    comparing Online RL vs. MLE Replay (or Seed 1 vs. Seed 2, or r=1 vs. r=32) across all 252
-    Qwen3-8B modules takes ~20 ms on CPU without materializing dense d_out x d_in matrices.
-    """
+    """Compute exact per-(layer, module) cos(ΔW_a, ΔW_b) and read-subspace overlap in O(r_a r_b d)."""
     cfg_a = json.loads((ckpt_a / "adapter_config.json").read_text(encoding="utf-8"))
     cfg_b = json.loads((ckpt_b / "adapter_config.json").read_text(encoding="utf-8"))
     sa = float(cfg_a["lora_alpha"]) / max(int(cfg_a["r"]), 1)
@@ -488,9 +457,12 @@ def compare_lora_checkpoints(ckpt_a: Path, ckpt_b: Path) -> list[dict[str, Any]]
 
     rows: list[dict[str, Any]] = []
     for prefix in sorted(set(ta.keys()) & set(tb.keys())):
-        if "A" not in ta[prefix] or "B" not in ta[prefix]:
-            continue
-        if "A" not in tb[prefix] or "B" not in tb[prefix]:
+        if (
+            "A" not in ta[prefix]
+            or "B" not in ta[prefix]
+            or "A" not in tb[prefix]
+            or "B" not in tb[prefix]
+        ):
             continue
 
         aa, ba = ta[prefix]["A"], ta[prefix]["B"]
@@ -500,10 +472,8 @@ def compare_lora_checkpoints(ckpt_a: Path, ckpt_b: Path) -> list[dict[str, Any]]
         layer = int(layer_m.group("layer")) if layer_m else -1
         module = prefix.rsplit(".", 1)[-1]
 
-        norm_sq_a = (sa * sa) * float(np.sum((ba.T @ ba) * (aa @ aa.T)))
-        norm_sq_b = (sb * sb) * float(np.sum((bb.T @ bb) * (ab @ ab.T)))
-        norm_wa = float(np.sqrt(max(0.0, norm_sq_a)))
-        norm_wb = float(np.sqrt(max(0.0, norm_sq_b)))
+        norm_wa = float(np.sqrt(max(0.0, (sa * sa) * float(np.sum((ba.T @ ba) * (aa @ aa.T))))))
+        norm_wb = float(np.sqrt(max(0.0, (sb * sb) * float(np.sum((bb.T @ bb) * (ab @ ab.T))))))
         inner = (sa * sb) * float(np.sum((ba.T @ bb) * (aa @ ab.T)))
         cos_dw = (
             float(inner / max(norm_wa * norm_wb, 1e-12)) if (norm_wa > 0 and norm_wb > 0) else 0.0
@@ -532,37 +502,30 @@ def compare_lora_checkpoints(ckpt_a: Path, ckpt_b: Path) -> list[dict[str, Any]]
     return rows
 
 
-_ATTN_MODULES = {"q_proj", "k_proj", "v_proj", "o_proj"}
-_MLP_MODULES = {"gate_proj", "up_proj", "down_proj"}
-
-
-def _should_zero_module(layer: int, module: str, mask_spec: str) -> bool:
-    spec = mask_spec.strip().lower()
-    if spec == "drop_attn":
-        return module in _ATTN_MODULES
-    if spec == "drop_mlp":
-        return module in _MLP_MODULES
-    if spec.startswith("drop_layers:"):
-        lo_s, hi_s = spec.split(":", 1)[1].split("-", 1)
-        return int(lo_s) <= layer <= int(hi_s)
-    if spec.startswith("keep_layers:"):
-        lo_s, hi_s = spec.split(":", 1)[1].split("-", 1)
-        return not (int(lo_s) <= layer <= int(hi_s))
-    raise ValueError(
-        f"Unsupported lora_mask '{mask_spec}'. Expected 'drop_attn', 'drop_mlp', "
-        "'drop_layers:L1-L2', or 'keep_layers:L1-L2'."
-    )
-
-
 def create_masked_lora_adapter(
     src_adapter_dir: Path,
     dst_adapter_dir: Path,
     mask_spec: str,
 ) -> dict[str, int]:
-    """Write a surgical knockout copy of a PEFT adapter with selected `lora_B` matrices zeroed.
+    """Write a surgical knockout copy of a PEFT adapter with selected `lora_B` matrices zeroed."""
+    spec = mask_spec.strip().lower()
 
-    Works directly with `vllm` `LoRARequest` (zero PyTorch hooks needed, full H100 vLLM throughput).
-    """
+    def _should_zero(layer: int, module: str) -> bool:
+        if spec == LoraMaskKind.DROP_ATTN.value:
+            return module in ATTN_LORA_MODULES
+        if spec == LoraMaskKind.DROP_MLP.value:
+            return module in MLP_LORA_MODULES
+        if spec.startswith("drop_layers:"):
+            lo_s, hi_s = spec.split(":", 1)[1].split("-", 1)
+            return int(lo_s) <= layer <= int(hi_s)
+        if spec.startswith("keep_layers:"):
+            lo_s, hi_s = spec.split(":", 1)[1].split("-", 1)
+            return not (int(lo_s) <= layer <= int(hi_s))
+        raise ValueError(
+            f"Unsupported lora_mask '{mask_spec}'. Expected '{LoraMaskKind.DROP_ATTN}', "
+            f"'{LoraMaskKind.DROP_MLP}', 'drop_layers:L1-L2', or 'keep_layers:L1-L2'."
+        )
+
     tensors = load_safetensors_as_fp32(src_adapter_dir / "adapter_model.safetensors")
     out_tensors: dict[str, np.ndarray] = {}
     kept, zeroed = 0, 0
@@ -574,7 +537,7 @@ def create_masked_lora_adapter(
             layer_m = _LAYER_RE.search(prefix)
             layer = int(layer_m.group("layer")) if layer_m else -1
             module = prefix.rsplit(".", 1)[-1]
-            if _should_zero_module(layer, module, mask_spec):
+            if _should_zero(layer, module):
                 out_tensors[key] = np.zeros_like(arr, dtype=np.float32)
                 zeroed += 1
             else:
