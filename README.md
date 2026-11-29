@@ -6,7 +6,12 @@
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
 
-Reproducible RLVR training, evaluation, and rollout-autopsy codebase studying **Switch vs. Skill in RLVR**—contrasting unbiased Dr. GRPO (`r=1` vs. `r=32` PEFT LoRA, `Qwen3-8B-Base` BF16, `verl` + vLLM) across high-prior `MATH` and official `Knights & Knaves` SAT deduction (`K-and-K/knights-and-knaves` `n=3..6` ID + `n=7,8` & `perturbed-knights-and-knaves` OOD), alongside windowed MLE SFT replay and per-module LoRA geometry telemetry.
+Codebase for an ongoing **series of experiments and mechanistic interpretability analyses on GRPO / RLVR understanding**—investigating what reinforcement learning with verifiable rewards actually changes inside base language models, when low-rank updates merely surface pre-existing capabilities (*Switch*) versus build genuine multi-step reasoning (*Skill*), and how online policy-gradient updates differ from supervised replay.
+
+## Scope & Research Focus
+
+- **Controlled GRPO / Dr. GRPO Experiments:** Contrasting `r=1` vs. `r=32` PEFT LoRA on `Qwen3-8B-Base` (BF16, `verl` + vLLM) across high-prior `MATH` and official `Knights & Knaves` SAT deduction (`K-and-K/knights-and-knaves` `n=3..6` ID + `n=7,8` & `perturbed-knights-and-knaves` OOD).
+- **RLVR Interpretability & Model Diffing:** Pairing `pass@k` coverage curves, rollout failure-mode autopsies, and windowed MLE SFT replay with per-module LoRA weight geometry telemetry, surgical adapter knockouts, and checkpoint-level trajectory analysis.
 
 ## Quickstart
 
