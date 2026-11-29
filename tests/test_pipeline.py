@@ -349,3 +349,217 @@ def test_smoke_e2e_preset_and_cli_dry_run(tmp_path: Path) -> None:
     )
     assert "Qwen/Qwen3-0.6B-Base" in smoke_out
     assert "trainer.total_training_steps=3" in smoke_out
+
+
+# ---------------------------------------------------------------------------
+# 6. OOD n=8 + Isomorphic Nonce-Role K&K-Iso, Multi-k Curves & Telemetry
+# ---------------------------------------------------------------------------
+def test_kk_n8_and_isomorphic_nonce_roles() -> None:
+    rng = random.Random(2026)
+    p8 = generate_unique_puzzle(8, rng)
+    assert p8["n_people"] == 8
+    assert len(p8["solution"]) == 8
+
+    iso_df, iso_sigs = build_kk_split(
+        counts_by_n={6: 2, 7: 2},
+        seed=9200,
+        template="qwen_math",
+        use_one_shot_n2=True,  # Must auto-disable knight/knave 1-shot for nonce roles
+        split="stress",
+        role_pair=("vexon", "lorg"),
+    )
+    assert len(iso_df) == 4
+    assert len(iso_sigs) == 4
+    assert set(iso_df["extra_info"].apply(lambda x: x["difficulty"])) == {"n=6_iso", "n=7_iso"}
+    first_prompt = iso_df.iloc[0]["prompt_text"]
+    assert "vexon" in first_prompt
+    assert "lorg" in first_prompt
+    assert "Zoe" not in first_prompt
+
+    # Verify custom-role grading (even when all inhabitants share one role!)
+    gt_all_true = {"Alice": "vexon", "Bob": "vexon"}
+    ok = verify_kk("Therefore: Alice is a vexon, Bob: vexon.", gt_all_true)
+    assert ok["score"] == 1.0
+    assert ok["parse_ok"] is True
+
+    wrong = verify_kk("Therefore: Alice is a vexon, Bob is a lorg.", gt_all_true)
+    assert wrong["score"] == 0.0
+    assert wrong["parse_ok"] is True
+
+
+def test_pass_at_k_curve_and_numeric_sft_window(tmp_path: Path) -> None:
+    from rlvr_analysis.eval.eval_checkpoint import compute_pass_at_k_curve
+    from rlvr_analysis.train.run_sft_replay import load_rollout_steps
+
+    curve = compute_pass_at_k_curve([(64, 0), (64, 2), (64, 64)])
+    assert set(curve.keys()) == {"1", "2", "4", "8", "16", "32", "64"}
+    assert curve["64"] > curve["16"] > curve["1"]
+
+    # Ensure unpadded step filenames (2.jsonl.gz vs 10.jsonl.gz) sort numerically, not lexicographically
+    rdir = tmp_path / "rollouts_train"
+    rdir.mkdir()
+    for s in (1, 2, 9, 10, 11):
+        with gzip.open(rdir / f"{s}.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({"input": f"P{s}", "output": f"C{s}", "score": 1.0}) + "\n")
+
+    last_one = load_rollout_records(rdir, mode="last_batch")
+    assert len(last_one) == 1
+    assert last_one[0]["completion"] == "C11"
+
+    last_win = load_rollout_steps(rdir, mode="last_window", window_steps=3)
+    assert [step for step, _ in last_win] == [9, 10, 11]
+
+
+def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) -> None:
+    import numpy as np
+
+    from rlvr_analysis.train.telemetry import (
+        archive_and_prune_checkpoints,
+        build_rollout_metrics_jsonl,
+        compare_lora_checkpoints,
+        compute_lora_step_stats,
+        create_masked_lora_adapter,
+        load_safetensors_as_fp32,
+        save_safetensors_numpy,
+    )
+
+    def _write_adapter(path: Path, rank: int, alpha: int, tensors: dict[str, np.ndarray]) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": alpha, "target_modules": ["q_proj", "down_proj"]})
+        )
+        save_safetensors_numpy(tensors, path / "adapter_model.safetensors", dtype="BF16")
+
+    rng = np.random.default_rng(7)
+    a0_q = rng.standard_normal((4, 16), dtype=np.float32)
+    a0_d = rng.standard_normal((4, 16), dtype=np.float32)
+    b0 = np.zeros((12, 4), dtype=np.float32)
+
+    ckpt_dir = tmp_path / "run" / "checkpoints"
+    step0 = ckpt_dir / "step_0"
+    _write_adapter(
+        step0,
+        rank=4,
+        alpha=32,
+        tensors={
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": a0_q,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": b0,
+            "base_model.model.model.layers.2.mlp.down_proj.lora_A.weight": a0_d,
+            "base_model.model.model.layers.2.mlp.down_proj.lora_B.weight": b0,
+        },
+    )
+
+    # Check BF16 round-trip accuracy
+    loaded0 = load_safetensors_as_fp32(step0 / "adapter_model.safetensors")
+    assert np.allclose(
+        loaded0["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"], a0_q, atol=2e-2
+    )
+
+    # Simulate verl writing global_step_10 and global_step_20 with heavy optimizer shards
+    for step, scale in ((10, 0.5), (20, 1.0)):
+        gs = ckpt_dir / f"global_step_{step}"
+        (gs / "actor" / "optim_shard.pt").parent.mkdir(parents=True, exist_ok=True)
+        (gs / "actor" / "optim_shard.pt").write_bytes(b"heavy_optim_state")
+        ak_q = a0_q + scale * rng.standard_normal((4, 16), dtype=np.float32)
+        bk_q = scale * rng.standard_normal((12, 4), dtype=np.float32)
+        ak_d = a0_d.copy()  # zero A rotation on down_proj
+        bk_d = np.outer(
+            np.ones(12, dtype=np.float32), np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        )
+        _write_adapter(
+            gs / "actor" / "lora_adapter",
+            rank=4,
+            alpha=32,
+            tensors={
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": ak_q,
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": bk_q,
+                "base_model.model.model.layers.2.mlp.down_proj.lora_A.weight": ak_d,
+                "base_model.model.model.layers.2.mlp.down_proj.lora_B.weight": bk_d,
+            },
+        )
+
+    lora_stats_path = tmp_path / "run" / "lora_stats.jsonl"
+    milestones = {0, 10, 20}
+
+    # Mid-run prune (is_final=False): deletes global_step_10, keeps global_step_20 intact for resume!
+    archive_and_prune_checkpoints(
+        ckpt_dir, milestones, lora_stats_path=lora_stats_path, is_final=False
+    )
+    assert not (ckpt_dir / "global_step_10").exists()
+    assert (ckpt_dir / "global_step_20" / "actor" / "optim_shard.pt").exists()
+    assert (ckpt_dir / "step_10" / "adapter_model.safetensors").exists()
+    assert (ckpt_dir / "step_20" / "adapter_model.safetensors").exists()
+
+    # Final prune (is_final=True): moves global_step_20 (with optim) into checkpoints/latest/
+    archive_and_prune_checkpoints(
+        ckpt_dir, milestones, lora_stats_path=lora_stats_path, is_final=True
+    )
+    assert not (ckpt_dir / "global_step_20").exists()
+    assert (ckpt_dir / "latest" / "actor" / "optim_shard.pt").exists()
+
+    stats_20 = compute_lora_step_stats(step0, ckpt_dir / "step_20", step=20)
+    assert len(stats_20) == 2
+    down_row = next(r for r in stats_20 if r["module"] == "down_proj")
+    assert down_row["cos_A_A0"] > 0.999
+    assert abs(down_row["stable_rank"] - 1.0) < 1e-4  # rank-1 outer product B -> stable_rank == 1
+
+    # Verify cross-rank compare_lora_checkpoints matches dense Frobenius cosine
+    r1_ckpt = tmp_path / "r1_ckpt"
+    a1_q = rng.standard_normal((1, 16), dtype=np.float32)
+    b1_q = rng.standard_normal((12, 1), dtype=np.float32)
+    _write_adapter(
+        r1_ckpt,
+        rank=1,
+        alpha=32,
+        tensors={
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": a1_q,
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": b1_q,
+        },
+    )
+    diff_rows = compare_lora_checkpoints(ckpt_dir / "step_20", r1_ckpt)
+    assert len(diff_rows) == 1
+    t20 = load_safetensors_as_fp32(ckpt_dir / "step_20" / "adapter_model.safetensors")
+    t1 = load_safetensors_as_fp32(r1_ckpt / "adapter_model.safetensors")
+    dw_20 = (32.0 / 4.0) * (
+        t20["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"]
+        @ t20["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
+    )
+    dw_1 = 32.0 * (
+        t1["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"]
+        @ t1["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
+    )
+    dense_cos = float(np.sum(dw_20 * dw_1) / (np.linalg.norm(dw_20) * np.linalg.norm(dw_1)))
+    assert abs(diff_rows[0]["cos_delta_W"] - dense_cos) < 1e-4
+
+    # Verify surgical LoRA knockouts (drop_attn & keep_layers)
+    masked_dir = tmp_path / "masked_drop_attn"
+    info = create_masked_lora_adapter(ckpt_dir / "step_20", masked_dir, "drop_attn")
+    assert info == {"kept_modules": 1, "zeroed_modules": 1}
+    masked_t = load_safetensors_as_fp32(masked_dir / "adapter_model.safetensors")
+    assert np.all(masked_t["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"] == 0.0)
+    assert np.any(masked_t["base_model.model.model.layers.2.mlp.down_proj.lora_B.weight"] != 0.0)
+
+    # Verify rollout metrics.jsonl builder + train.log merging
+    rtrain = tmp_path / "run" / "rollouts_train"
+    rtrain.mkdir(parents=True)
+    p_a = "You meet 3 inhabitants: Alice, Bob, and Chloe."
+    p_b = "You meet 7 inhabitants: Alice, Bob, Chloe, David, Emma, Frank, and Grace."
+    step10_lines = [
+        {"input": p_a, "output": "ok", "score": 1.0, "parse_ok": True, "completion_len": 100},
+        {"input": p_a, "output": "ok2", "score": 1.0, "parse_ok": True, "completion_len": 120},
+        {"input": p_b, "output": "bad", "score": 0.0, "parse_ok": False, "completion_len": 400},
+        {"input": p_b, "output": "bad2", "score": 0.0, "parse_ok": True, "completion_len": 500},
+    ]
+    (rtrain / "10.jsonl").write_text("\n".join(json.dumps(x) for x in step10_lines) + "\n")
+    tlog = tmp_path / "run" / "train.log"
+    tlog.write_text("step:10 - actor/ppo_kl:0.0042 - actor/entropy:0.315 - actor/grad_norm:0.88\n")
+    mpath = tmp_path / "run" / "metrics.jsonl"
+    assert build_rollout_metrics_jsonl(rtrain, mpath, train_log_path=tlog, group_size=2) == 1
+    mrow = json.loads(mpath.read_text().strip())
+    assert mrow["step"] == 10
+    assert mrow["all_one_group_frac"] == 0.5
+    assert mrow["all_zero_group_frac"] == 0.5
+    assert mrow["zero_var_group_frac"] == 1.0
+    assert mrow["reward_by_difficulty"] == {"n=3": 1.0, "n=7_ood": 0.0}
+    assert mrow["kl_sampler_learner"] == 0.0042
+    assert mrow["grad_norm"] == 0.88

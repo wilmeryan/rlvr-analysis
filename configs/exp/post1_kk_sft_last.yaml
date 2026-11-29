@@ -5,5 +5,5 @@ defaults:
   - override /algo: sft_replay
 
 post: post1_sft
-exp_group: post1_kk_sft_last_r${lora.rank}
+exp_group: post1_kk_sft_${algo.mode}_r${lora.rank}
 exp_name: ${exp_group}_from_${algo.source_run}_s${seed}

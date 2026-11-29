@@ -26,6 +26,7 @@ algo:
 task:
   train_file: data/processed/smoke_kk_train.parquet
   val_file: data/processed/smoke_kk_val.parquet
+  stress_val_file: null
   total_steps: 3
   eval_freq: 2
   save_freq: 2

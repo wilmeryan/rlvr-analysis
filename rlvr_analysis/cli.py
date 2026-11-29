@@ -181,20 +181,25 @@ def sft_replay(
         RankChoice, typer.Option("--rank", "-r", help="Target LoRA rank(s)")
     ] = RankChoice.all,
     mode: Annotated[
-        str, typer.Option("--mode", help="Replay mode (last_batch | chrono)")
-    ] = "last_batch",
+        str,
+        typer.Option(
+            "--mode",
+            help="Replay mode (last_window [4,096 rollouts] | last_batch [256] | chrono [1..T])",
+        ),
+    ] = "last_window",
     override: Annotated[
         list[str] | None,
         typer.Option("--override", "-o", help="Extra Hydra override"),
     ] = None,
 ) -> None:
     """Run Day-4 / Post 2-3 Maximum-Likelihood SFT replay over archived RL rollouts."""
+    exp_preset = "post1_math_sft_last" if "math" in source_run.lower() else "post1_kk_sft_last"
     ranks = ["r32", "r1"] if rank == RankChoice.all else [f"r{rank.value}"]
     for r_cfg in ranks:
         _run_module(
             "rlvr_analysis.train.run_sft_replay",
             [
-                "+exp=post1_kk_sft_last",
+                f"+exp={exp_preset}",
                 f"lora={r_cfg}",
                 f"algo.source_run={source_run}",
                 f"algo.mode={mode}",
@@ -210,25 +215,74 @@ def eval_ckpt(
         str | None, typer.Option("--adapter", "-a", help="PEFT adapter path (omit for Base)")
     ] = None,
     n_samples: Annotated[
-        int, typer.Option("--n-samples", "-n", help="Samples per prompt (1 or 16 for pass@16)")
+        int, typer.Option("--n-samples", "-n", help="Samples per prompt (1, 16, or 64 for pass@k)")
     ] = 1,
     full_math500: Annotated[
         bool, typer.Option("--full-math500", help="Evaluate full MATH-500 instead of val_200")
     ] = False,
+    val_file: Annotated[
+        str | None,
+        typer.Option(
+            "--val-file", help="Custom parquet path (e.g. data/processed/kk_val_stress.parquet)"
+        ),
+    ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens", help="Override max_response_tokens (e.g. 4096 truncation check)"
+        ),
+    ] = None,
+    lora_mask: Annotated[
+        str | None,
+        typer.Option(
+            "--lora-mask",
+            help="Surgical LoRA knockout (drop_attn | drop_mlp | drop_layers:L1-L2 | keep_layers:L1-L2)",
+        ),
+    ] = None,
     override: Annotated[
         list[str] | None,
         typer.Option("--override", "-o", help="Extra Hydra override"),
     ] = None,
 ) -> None:
-    """Evaluate Base or any saved PEFT LoRA checkpoint with failure-mode tagging."""
+    """Evaluate Base or any saved PEFT LoRA checkpoint (with optional knockouts or stress splits)."""
     args = [
         f"task={task}",
         f"eval.adapter_path={'null' if adapter is None else adapter}",
+        f"eval.lora_mask={'null' if lora_mask is None else lora_mask}",
+        f"eval.val_file={'null' if val_file is None else val_file}",
+        f"eval.max_tokens={'null' if max_tokens is None else max_tokens}",
         f"eval.n_samples={n_samples}",
         f"eval.full_math500={'true' if full_math500 else 'false'}",
         *(override or []),
     ]
     _run_module("rlvr_analysis.eval.eval_checkpoint", args)
+
+
+@app.command("lora-diff")
+def lora_diff(
+    ckpt_a: Annotated[Path, typer.Option("--ckpt-a", help="First PEFT checkpoint directory")],
+    ckpt_b: Annotated[Path, typer.Option("--ckpt-b", help="Second PEFT checkpoint directory")],
+    out: Annotated[
+        Path | None, typer.Option("--out", help="Optional JSONL output path for all 252 modules")
+    ] = None,
+) -> None:
+    """Compare two LoRA checkpoints (e.g. Online RL vs. MLE Replay, or Seed 1 vs. Seed 2) on CPU."""
+    import json
+
+    from rlvr_analysis.train.telemetry import compare_lora_checkpoints
+
+    rows = compare_lora_checkpoints(ckpt_a, ckpt_b)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+    mean_cos = sum(r["cos_delta_W"] for r in rows) / max(len(rows), 1)
+    mean_sub = sum(r["read_subspace_overlap"] for r in rows) / max(len(rows), 1)
+    typer.echo(
+        f"[lora-diff] Compared {len(rows)} modules: mean cos(ΔW)={mean_cos:.4f}, "
+        f"mean read_subspace_overlap={mean_sub:.4f}"
+    )
 
 
 @app.command()
@@ -277,7 +331,7 @@ def sync(
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
-    ignore = ["**/latest/**", "**/optim*", "**/fsdp*", "*.tmp"]
+    ignore = ["**/latest/**", "**/global_step_*/**", "**/optim*", "**/fsdp*", "*.tmp"]
     if mode == SyncMode.push:
         api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
         targets = [Path(subpath)] if subpath else [Path("artifacts/init_adapters"), Path("runs")]

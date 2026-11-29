@@ -60,11 +60,11 @@ def _load_eval_questions(task: str) -> list[dict]:
             for i, r in enumerate(sampled)
         ]
 
-    # K&K
+    # K&K (200 core val prompts n=3..7 for Gate 1 + 25 OOD n=8 saturation audit prompts)
     from rlvr_analysis.data.build_kk import build_kk_split
 
     df, _ = build_kk_split(
-        counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50},
+        counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50, 8: 25},
         seed=9000,
         template="no_template",
         use_one_shot_n2=False,
@@ -83,6 +83,8 @@ def _load_eval_questions(task: str) -> list[dict]:
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
+    from collections import defaultdict
+
     from vllm import LLM, SamplingParams
 
     out_dir = Path(cfg.runs_root) / "step0_audit"
@@ -130,25 +132,34 @@ def main(cfg: DictConfig) -> None:
             out_p1 = llm.generate(prompts, sp_p1)
             out_p8 = llm.generate(prompts, sp_p8)
 
-            p1_scores, parse_fails, lens, p8_scores = [], [], [], []
+            p1_core, parse_fails_core, lens_core, p8_core = [], [], [], []
+            bucket_p1: dict[str, list[float]] = defaultdict(list)
+            bucket_p8: dict[str, list[float]] = defaultdict(list)
             logged: list[dict] = []
             for item, o1, o8 in zip(items, out_p1, out_p8, strict=True):
                 cand1 = o1.outputs[0]
                 res1 = compute_score(task, cand1.text, item["ground_truth"])
-                p1_scores.append(res1["score"])
-                parse_fails.append(0.0 if res1["parse_ok"] else 1.0)
-                lens.append(len(cand1.token_ids))
-
                 c8 = sum(
                     1
                     for cand in o8.outputs
                     if compute_score(task, cand.text, item["ground_truth"])["score"] >= 0.5
                 )
-                p8_scores.append(pass_at_k(len(o8.outputs), c8, 8))
+                p8_val = pass_at_k(len(o8.outputs), c8, 8)
+                diff = str(item["difficulty"])
+                bucket_p1[diff].append(res1["score"])
+                bucket_p8[diff].append(p8_val)
+
+                # Keep Gate 1 headline pass@1 / pass@8 strictly on the 200-prompt core val (n<=7)
+                if diff != "n=8_ood":
+                    p1_core.append(res1["score"])
+                    parse_fails_core.append(0.0 if res1["parse_ok"] else 1.0)
+                    lens_core.append(len(cand1.token_ids))
+                    p8_core.append(p8_val)
+
                 logged.append(
                     {
                         "prompt_id": item["prompt_id"],
-                        "difficulty": item["difficulty"],
+                        "difficulty": diff,
                         "ground_truth": item["ground_truth"],
                         "completion": cand1.text,
                         "score": res1["score"],
@@ -168,10 +179,16 @@ def main(cfg: DictConfig) -> None:
                 "task": task,
                 "template": template,
                 "one_shot_n2": one_shot,
-                "pass@1": round(sum(p1_scores) / len(p1_scores), 4),
-                "pass@8": round(sum(p8_scores) / len(p8_scores), 4),
-                "parse_fail_rate": round(sum(parse_fails) / len(parse_fails), 4),
-                "avg_len": round(sum(lens) / len(lens), 1),
+                "pass@1": round(sum(p1_core) / len(p1_core), 4),
+                "pass@8": round(sum(p8_core) / len(p8_core), 4),
+                "parse_fail_rate": round(sum(parse_fails_core) / len(parse_fails_core), 4),
+                "avg_len": round(sum(lens_core) / len(lens_core), 1),
+                "pass@1_by_bucket": {
+                    b: round(sum(v) / len(v), 4) for b, v in sorted(bucket_p1.items())
+                },
+                "pass@8_by_bucket": {
+                    b: round(sum(v) / len(v), 4) for b, v in sorted(bucket_p8.items())
+                },
             }
             summary_rows.append(row)
             print(f"[step0_audit] {row}")

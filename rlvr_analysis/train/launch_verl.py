@@ -9,12 +9,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
 from rlvr_analysis.train.init_lora import validate_lora_targets
+from rlvr_analysis.train.telemetry import (
+    archive_and_prune_checkpoints,
+    build_rollout_metrics_jsonl,
+)
 
 
 def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
@@ -164,22 +169,14 @@ def compress_train_rollouts(rollout_dir: Path) -> int:
 
 
 def prune_optimizer_shards(ckpt_dir: Path, milestone_steps: set[int]) -> None:
-    """Keep lightweight PEFT lora_adapter directories at milestones; strip heavy FSDP/optim files."""
-    if not ckpt_dir.exists():
-        return
-    step_dirs = sorted(ckpt_dir.glob("global_step_*"))
-    for step_dir in step_dirs:
-        try:
-            step = int(step_dir.name.replace("global_step_", ""))
-        except ValueError:
-            continue
-        adapter_src = step_dir / "actor" / "lora_adapter"
-        if step in milestone_steps and adapter_src.exists():
-            dst = ckpt_dir / f"step_{step}"
-            if not dst.exists():
-                shutil.copytree(adapter_src, dst)
-        # Remove heavy FSDP/optimizer shards once run completes cleanly
-        shutil.rmtree(step_dir, ignore_errors=True)
+    """Keep lightweight PEFT lora_adapter directories at milestones; keep optimizer only in latest/."""
+    lora_stats_path = ckpt_dir.parent / "lora_stats.jsonl"
+    archive_and_prune_checkpoints(
+        ckpt_dir=ckpt_dir,
+        milestone_steps=milestone_steps,
+        lora_stats_path=lora_stats_path,
+        is_final=True,
+    )
 
 
 def _git_commit() -> str:
@@ -187,6 +184,62 @@ def _git_commit() -> str:
         return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     except Exception:
         return "untracked"
+
+
+def _run_with_tee_and_watcher(
+    cmd: list[str],
+    env: dict[str, str],
+    run_dir: Path,
+    milestones: set[int],
+    poll_interval_sec: float = 15.0,
+) -> int:
+    """Stream verl stdout+stderr to both console and `train.log` while pruning old FSDP shards live."""
+    ckpt_dir = run_dir / "checkpoints"
+    lora_stats_path = run_dir / "lora_stats.jsonl"
+    train_log_path = run_dir / "train.log"
+    stop_event = threading.Event()
+
+    def _watcher() -> None:
+        while not stop_event.wait(poll_interval_sec):
+            try:
+                archive_and_prune_checkpoints(
+                    ckpt_dir=ckpt_dir,
+                    milestone_steps=milestones,
+                    lora_stats_path=lora_stats_path,
+                    is_final=False,
+                )
+            except Exception as exc:
+                print(
+                    f"[launch_verl] Warning: live checkpoint watcher error: {exc}", file=sys.stderr
+                )
+
+    watcher = threading.Thread(target=_watcher, daemon=True)
+    watcher.start()
+    rc = 1
+    try:
+        with train_log_path.open("a", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log_fh.write(line)
+                log_fh.flush()
+            rc = proc.wait()
+    finally:
+        stop_event.set()
+        watcher.join(timeout=5.0)
+
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return rc
 
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
@@ -221,19 +274,32 @@ def main(cfg: DictConfig) -> None:
     env = os.environ.copy()
     env.update(env_updates)
 
+    milestones = {int(s) for s in cfg.task.milestone_steps}
     print(f"[launch_verl] Starting {cfg.exp_name} (run_dir={run_dir})")
     exit_code = 0
     try:
-        subprocess.run(cmd, env=env, check=True)
+        _run_with_tee_and_watcher(cmd=cmd, env=env, run_dir=run_dir, milestones=milestones)
     except subprocess.CalledProcessError as exc:
         exit_code = exc.returncode
         raise
     finally:
         n_gz = compress_train_rollouts(run_dir / "rollouts_train")
-        print(f"[launch_verl] Gzipped {n_gz} training rollout files.")
+        n_metrics = build_rollout_metrics_jsonl(
+            rollout_train_dir=run_dir / "rollouts_train",
+            out_metrics_path=run_dir / "metrics.jsonl",
+            train_log_path=run_dir / "train.log",
+            group_size=int(cfg.algo.group_size),
+        )
+        print(
+            f"[launch_verl] Gzipped {n_gz} rollout file(s); wrote {n_metrics} step(s) to metrics.jsonl."
+        )
+        archive_and_prune_checkpoints(
+            ckpt_dir=run_dir / "checkpoints",
+            milestone_steps=milestones,
+            lora_stats_path=run_dir / "lora_stats.jsonl",
+            is_final=(exit_code == 0),
+        )
         if exit_code == 0:
-            milestones = {int(s) for s in cfg.task.milestone_steps}
-            prune_optimizer_shards(run_dir / "checkpoints", milestones)
             (run_dir / "DONE").write_text("ok\n")
         if str(cfg.logging.hf_sync_enabled) == "1" and cfg.logging.hf_backup_repo:
             subprocess.run(["bash", "scripts/sync_hf.sh", "push", str(run_dir)], check=False)

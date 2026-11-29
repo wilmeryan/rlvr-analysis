@@ -17,6 +17,10 @@ dry_run: false
 
 eval:
   adapter_path: null
+  lora_mask: null
+  val_file: null
+  max_tokens: null
+  save_token_ids: true
   temperature: 0.6
   top_p: 0.95
   n_samples: 1

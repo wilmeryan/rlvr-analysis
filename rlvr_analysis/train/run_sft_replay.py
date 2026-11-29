@@ -3,19 +3,100 @@
 Implements Sheng et al. (arXiv:2611.33102) MLE replay:
 - Standard next-token cross-entropy on completion tokens ONLY (prompt masked with -100).
 - Trains on ALL archived rollouts (both right and wrong, unless `filter_positive_only=true`).
-- Supports `last_batch` (Day-4 unconditional K&K follow-up & Post 2/3 θ_MLE_last) and
-  `chrono` (chronological step-by-step replay for Post 2 θ_MLE_chrono).
+- Modes:
+  * `last_window` (default): last `window_steps` batches (e.g. D_485..500 = 4,096 unfiltered
+    rollouts on K&K; D_185..200 = 4,096 rollouts on MATH), matching Sheng et al. sample scale.
+  * `last_batch`: single final rollout batch D_T (256 rollouts).
+  * `chrono`: strict chronological replay (D_1 .. D_T) with 1 optimizer update per RL batch and
+    intermediate milestone adapter + `lora_stats.jsonl` saves so θ_RL(t) vs. θ_MLE(t) can be
+    compared step-for-step.
 """
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
+import shutil
 from pathlib import Path
 from typing import Any, cast
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
+
+from rlvr_analysis.train.telemetry import append_lora_stats_if_missing
+
+
+def _parse_file_step(path: Path, fallback: int = 0) -> int:
+    stem = path.name.replace(".jsonl.gz", "").replace(".jsonl", "")
+    digits = "".join(ch for ch in stem if ch.isdigit())
+    return int(digits) if digits else fallback
+
+
+def load_rollout_steps(
+    rollout_dir: Path,
+    mode: str = "last_batch",
+    start_step: int | None = None,
+    end_step: int | None = None,
+    filter_positive_only: bool = False,
+    window_steps: int = 16,
+) -> list[tuple[int, list[dict]]]:
+    """Load archived training rollouts grouped chronologically as `[(rl_step, records), ...]`."""
+    files = sorted(
+        list(rollout_dir.glob("*.jsonl.gz")) + list(rollout_dir.glob("*.jsonl")),
+        key=lambda p: (_parse_file_step(p), p.name),
+    )
+    if not files:
+        raise FileNotFoundError(f"No rollout JSONL files found in {rollout_dir}")
+
+    if start_step is None and end_step is None:
+        if mode == "last_batch":
+            selected = [files[-1]]
+        elif mode == "last_window":
+            w = max(1, int(window_steps))
+            selected = files[-w:]
+        elif mode == "chrono":
+            selected = files
+        else:
+            raise ValueError(
+                f"Unsupported sft_replay mode '{mode}'. Expected 'last_window', 'last_batch', or 'chrono'."
+            )
+    else:
+        selected = []
+        for idx, path in enumerate(files, 1):
+            step = _parse_file_step(path, fallback=idx)
+            if start_step is not None and step < int(start_step):
+                continue
+            if end_step is not None and step > int(end_step):
+                continue
+            selected.append(path)
+
+    step_batches: list[tuple[int, list[dict]]] = []
+    for idx, path in enumerate(selected, 1):
+        step = _parse_file_step(path, fallback=idx)
+        batch_records: list[dict] = []
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if "step" in rec:
+                    with contextlib.suppress(TypeError, ValueError):
+                        step = int(rec["step"])
+                score = float(rec.get("score", rec.get("reward", 0.0)))
+                if filter_positive_only and score <= 0.0:
+                    continue
+                prompt = rec.get("input", rec.get("prompt", ""))
+                completion = rec.get("output", rec.get("completion", ""))
+                if prompt and completion:
+                    batch_records.append(
+                        {"prompt": str(prompt), "completion": str(completion), "score": score}
+                    )
+        if batch_records:
+            step_batches.append((step, batch_records))
+
+    return step_batches
 
 
 def load_rollout_records(
@@ -24,43 +105,46 @@ def load_rollout_records(
     start_step: int | None = None,
     end_step: int | None = None,
     filter_positive_only: bool = False,
+    window_steps: int = 16,
 ) -> list[dict]:
-    """Load archived training rollouts from compressed or uncompressed JSONL files."""
-    files = sorted(list(rollout_dir.glob("*.jsonl.gz")) + list(rollout_dir.glob("*.jsonl")))
-    if not files:
-        raise FileNotFoundError(f"No rollout JSONL files found in {rollout_dir}")
+    """Load archived training rollouts as a flat list of `{prompt, completion, score}` dicts."""
+    step_batches = load_rollout_steps(
+        rollout_dir=rollout_dir,
+        mode=mode,
+        start_step=start_step,
+        end_step=end_step,
+        filter_positive_only=filter_positive_only,
+        window_steps=window_steps,
+    )
+    return [rec for _, batch in step_batches for rec in batch]
 
-    if mode == "last_batch" and start_step is None and end_step is None:
-        selected = [files[-1]]
-    else:
-        selected = []
-        for path in files:
-            digits = "".join(ch for ch in path.stem if ch.isdigit())
-            step = int(digits) if digits else 0
-            if start_step is not None and step < start_step:
-                continue
-            if end_step is not None and step > end_step:
-                continue
-            selected.append(path)
 
-    records: list[dict] = []
-    for path in selected:
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                score = float(rec.get("score", rec.get("reward", 0.0)))
-                if filter_positive_only and score <= 0.0:
-                    continue
-                prompt = rec.get("input", rec.get("prompt", ""))
-                completion = rec.get("output", rec.get("completion", ""))
-                if prompt and completion:
-                    records.append(
-                        {"prompt": str(prompt), "completion": str(completion), "score": score}
-                    )
-    return records
+def _forward_microbatch_loss(model, chunk: list[dict], tokenizer, max_len: int):
+    import torch
+
+    input_ids_list, labels_list = [], []
+    for rec in chunk:
+        p_ids = tokenizer.encode(rec["prompt"], add_special_tokens=False)
+        c_ids = [
+            *tokenizer.encode(rec["completion"], add_special_tokens=False),
+            tokenizer.eos_token_id,
+        ]
+        full = (p_ids + c_ids)[:max_len]
+        labels = ([-100] * len(p_ids) + c_ids)[:max_len]
+        input_ids_list.append(torch.tensor(full, dtype=torch.long))
+        labels_list.append(torch.tensor(labels, dtype=torch.long))
+
+    max_t = max(t.size(0) for t in input_ids_list)
+    pad_id = tokenizer.pad_token_id
+    input_ids = torch.full((len(chunk), max_t), pad_id, dtype=torch.long, device="cuda")
+    attn_mask = torch.zeros((len(chunk), max_t), dtype=torch.long, device="cuda")
+    labels_t = torch.full((len(chunk), max_t), -100, dtype=torch.long, device="cuda")
+    for b, (inp, lab) in enumerate(zip(input_ids_list, labels_list, strict=True)):
+        input_ids[b, : inp.size(0)] = inp
+        attn_mask[b, : inp.size(0)] = 1
+        labels_t[b, : lab.size(0)] = lab
+
+    return model(input_ids=input_ids, attention_mask=attn_mask, labels=labels_t).loss
 
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
@@ -69,19 +153,34 @@ def main(cfg: DictConfig) -> None:
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    mode = str(cfg.algo.mode)
+    window_steps = int(cfg.algo.get("window_steps", 16))
     src_dir = Path(cfg.runs_root) / str(cfg.algo.source_run) / "rollouts_train"
-    records = load_rollout_records(
+    step_batches = load_rollout_steps(
         rollout_dir=src_dir,
-        mode=str(cfg.algo.mode),
+        mode=mode,
         start_step=cfg.algo.start_step,
         end_step=cfg.algo.end_step,
         filter_positive_only=bool(cfg.algo.filter_positive_only),
+        window_steps=window_steps,
     )
-    print(f"[sft_replay] Loaded {len(records)} rollouts from {src_dir} (mode={cfg.algo.mode})")
+    total_rollouts = sum(len(b) for _, b in step_batches)
+    print(
+        f"[sft_replay] Loaded {total_rollouts} rollouts across {len(step_batches)} step file(s) "
+        f"from {src_dir} (mode={mode})"
+    )
 
     run_dir = Path(cfg.runs_root) / str(cfg.exp_name)
+    ckpt_dir = run_dir / "checkpoints"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config_resolved.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
+
+    # Copy deterministic Step-0 A_0 into checkpoints/step_0 so lora_stats.jsonl matches RL runs
+    init_adapter = Path(cfg.lora.init_adapter_dir)
+    step0_dst = ckpt_dir / "step_0"
+    if not step0_dst.exists():
+        shutil.copytree(init_adapter, step0_dst)
+    lora_stats_path = run_dir / "lora_stats.jsonl"
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.hf_path)
     if tokenizer.pad_token_id is None:
@@ -94,8 +193,6 @@ def main(cfg: DictConfig) -> None:
     )
     base.gradient_checkpointing_enable()
 
-    # Load exact deterministic Step-0 A_0 adapter so Post 2 cos(a_final, a_0) is directly comparable!
-    init_adapter = Path(cfg.lora.init_adapter_dir)
     model = PeftModel.from_pretrained(base, str(init_adapter), is_trainable=True)
     model.train()
 
@@ -115,60 +212,96 @@ def main(cfg: DictConfig) -> None:
             entity=cfg.logging.wandb_entity,
             group=str(cfg.exp_group),
             name=str(cfg.exp_name),
-            tags=[str(t) for t in cfg.logging.tags] + ["sft_replay"],
+            tags=[*[str(t) for t in cfg.logging.tags], "sft_replay", f"mode_{mode}"],
             config=cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True)),
         )
 
-    batch_size = int(cfg.algo.batch_size)
     micro_bs = int(cfg.algo.micro_batch_size)
-    accum_steps = max(1, batch_size // micro_bs)
     max_len = int(cfg.algo.max_seq_len)
-
+    milestones = {int(s) for s in cfg.task.get("milestone_steps", [])}
+    metrics_rows: list[dict] = []
     global_step = 0
-    for epoch in range(int(cfg.algo.epochs)):
-        optimizer.zero_grad()
-        running_loss = 0.0
-        for idx in range(0, len(records), micro_bs):
-            chunk = records[idx : idx + micro_bs]
-            input_ids_list, labels_list = [], []
-            for rec in chunk:
-                p_ids = tokenizer.encode(rec["prompt"], add_special_tokens=False)
-                c_ids = [
-                    *tokenizer.encode(rec["completion"], add_special_tokens=False),
-                    tokenizer.eos_token_id,
-                ]
-                full = (p_ids + c_ids)[:max_len]
-                labels = ([-100] * len(p_ids) + c_ids)[:max_len]
-                input_ids_list.append(torch.tensor(full, dtype=torch.long))
-                labels_list.append(torch.tensor(labels, dtype=torch.long))
 
-            max_t = max(t.size(0) for t in input_ids_list)
-            pad_id = tokenizer.pad_token_id
-            input_ids = torch.full((len(chunk), max_t), pad_id, dtype=torch.long, device="cuda")
-            attn_mask = torch.zeros((len(chunk), max_t), dtype=torch.long, device="cuda")
-            labels_t = torch.full((len(chunk), max_t), -100, dtype=torch.long, device="cuda")
-            for b, (inp, lab) in enumerate(zip(input_ids_list, labels_list, strict=True)):
-                input_ids[b, : inp.size(0)] = inp
-                attn_mask[b, : inp.size(0)] = 1
-                labels_t[b, : lab.size(0)] = lab
+    if mode == "chrono":
+        # Strict 1 optimizer update per RL rollout batch so θ_MLE(t) aligns 1-to-1 with θ_RL(t)
+        for rl_step, batch_records in step_batches:
+            optimizer.zero_grad()
+            n_micro = max(1, (len(batch_records) + micro_bs - 1) // micro_bs)
+            running_loss = 0.0
+            for idx in range(0, len(batch_records), micro_bs):
+                chunk = batch_records[idx : idx + micro_bs]
+                loss = _forward_microbatch_loss(model, chunk, tokenizer, max_len)
+                (loss / n_micro).backward()
+                running_loss += float(loss.detach().cpu())
 
-            loss = model(input_ids=input_ids, attention_mask=attn_mask, labels=labels_t).loss
-            (loss / accum_steps).backward()
-            running_loss += float(loss.detach().cpu())
-
-            if ((idx // micro_bs) + 1) % accum_steps == 0 or (idx + micro_bs) >= len(records):
+            grad_norm = float(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.algo.grad_clip))
+            )
+            optimizer.step()
+            optimizer.zero_grad()
+            global_step = int(rl_step)
+            avg_loss = running_loss / n_micro
+            row = {
+                "step": global_step,
+                "n_rollouts": len(batch_records),
+                "sft_loss": round(avg_loss, 6),
+                "grad_norm": round(grad_norm, 6),
+            }
+            metrics_rows.append(row)
+            if wandb_run is not None:
+                wandb_run.log({"sft/loss": avg_loss, "sft/grad_norm": grad_norm}, step=global_step)
+
+            if global_step in milestones:
+                ms_ckpt = ckpt_dir / f"step_{global_step}"
+                ms_ckpt.mkdir(parents=True, exist_ok=True)
+                model.save_pretrained(ms_ckpt, safe_serialization=True)
+                append_lora_stats_if_missing(lora_stats_path, step0_dst, ms_ckpt, step=global_step)
+    else:
+        records = [rec for _, batch in step_batches for rec in batch]
+        batch_size = int(cfg.algo.batch_size)
+        for epoch in range(int(cfg.algo.epochs)):
+            for b_start in range(0, len(records), batch_size):
+                macro_batch = records[b_start : b_start + batch_size]
+                n_micro = max(1, (len(macro_batch) + micro_bs - 1) // micro_bs)
+                optimizer.zero_grad()
+                running_loss = 0.0
+                for idx in range(0, len(macro_batch), micro_bs):
+                    chunk = macro_batch[idx : idx + micro_bs]
+                    loss = _forward_microbatch_loss(model, chunk, tokenizer, max_len)
+                    (loss / n_micro).backward()
+                    running_loss += float(loss.detach().cpu())
+
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.algo.grad_clip))
+                )
                 optimizer.step()
                 optimizer.zero_grad()
                 global_step += 1
-                avg_loss = running_loss / accum_steps
-                running_loss = 0.0
+                avg_loss = running_loss / n_micro
+                metrics_rows.append(
+                    {
+                        "step": global_step,
+                        "epoch": epoch,
+                        "n_rollouts": len(macro_batch),
+                        "sft_loss": round(avg_loss, 6),
+                        "grad_norm": round(grad_norm, 6),
+                    }
+                )
                 if wandb_run is not None:
-                    wandb_run.log({"sft/loss": avg_loss, "sft/epoch": epoch}, step=global_step)
+                    wandb_run.log(
+                        {"sft/loss": avg_loss, "sft/epoch": epoch, "sft/grad_norm": grad_norm},
+                        step=global_step,
+                    )
 
-    out_ckpt = run_dir / "checkpoints" / "final"
+    out_ckpt = ckpt_dir / "final"
     out_ckpt.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(out_ckpt, safe_serialization=True)
+    append_lora_stats_if_missing(lora_stats_path, step0_dst, out_ckpt, step=max(1, global_step))
+
+    with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as fh:
+        for r in metrics_rows:
+            fh.write(json.dumps(r) + "\n")
+
     (run_dir / "DONE").write_text("ok\n")
     if wandb_run is not None:
         wandb_run.finish()

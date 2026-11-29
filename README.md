@@ -6,10 +6,7 @@
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
 
-Reproducible RLVR research codebase for the 3-post **Switch vs. Skill in RLVR** series:
-1. **Post 1 (Capacity & Rollouts):** Unbiased Dr. GRPO (`r=1` vs. `r=32` LoRA) on high-prior `MATH` vs. low-prior `Knights & Knaves` (`Qwen3-8B-Base`, BF16, `verl` + vLLM).
-2. **Post 2 (White-Box Causal Model Diffing):** Zero new RL — `cos(a_final, a_0)` rotation, token-level KL vs. entropy, `Δlogit[EOS]=0`, layer-band toggling, static steering vectors, and Online Dr. GRPO vs. MLE SFT replay.
-3. **Post 3 (Trajectory Geometry & Early Extrapolation):** Step-0→500 phase transitions, `GRPO-Easy` vs. `GRPO-Hard` denoised cross-seed Gram matrices (shared `A_0`), and discovery bend vs. weight-space barrier.
+Reproducible RLVR training, evaluation, and rollout-autopsy codebase studying **Switch vs. Skill in RLVR**—contrasting unbiased Dr. GRPO (`r=1` vs. `r=32` PEFT LoRA, `Qwen3-8B-Base` BF16, `verl` + vLLM) across high-prior `MATH` and procedural `Knights & Knaves` SAT deduction (`n=3..6` ID + `n=7,8` & isomorphic OOD), alongside windowed MLE SFT replay and per-module LoRA geometry telemetry.
 
 ## Quickstart
 

@@ -45,9 +45,29 @@ Update `configs/lora/r32.yaml` and `configs/lora/r1.yaml`, then launch full resu
 make tmux-cmd NAME=post1_matrix CMD="make matrix INFRA=h100_1gpu"
 ```
 
-## Phase 4 — Unconditional Day-4 SFT Replay, Autopsy & Figures
+## Phase 4 — Unconditional Day-4 SFT Replay, Stress Evals, Autopsy & Figures
 ```bash
+# 1. Windowed MLE SFT replay (4,096 unfiltered rollouts -> fresh r=1 & r=32 from step_0 A_0)
 make sft-replay RUN=post1_kk_r32_s1
+make sft-replay RUN=post1_math_r32_s1
+
+# 2. Multi-k pass@1..64, OOD n=8 + K&K-Iso stress set, and 4096-token truncation check
+python3 -m rlvr_analysis.cli eval --task kk --n-samples 64
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --n-samples 64
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r1_s1/checkpoints/step_500 --n-samples 64
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --val-file data/processed/kk_val_stress.parquet
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r1_s1/checkpoints/step_500 --val-file data/processed/kk_val_stress.parquet
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --max-tokens 4096
+
+# 3. RL's Razor cross-task forgetting check (Online RL vs. MLE SFT Replay)
+python3 -m rlvr_analysis.cli eval --task math --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --full-math500
+python3 -m rlvr_analysis.cli eval --task math --adapter runs/post1_kk_sft_last_window_r32_from_post1_kk_r32_s1_s1/checkpoints/final --full-math500
+
+# 4. Zero-retraining vLLM LoRA knockouts & CPU weight-alignment diff (Post 1 -> Post 2 bridge)
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --lora-mask drop_attn
+python3 -m rlvr_analysis.cli eval --task kk --adapter runs/post1_kk_r32_s1/checkpoints/step_500 --lora-mask drop_mlp
+python3 -m rlvr_analysis.cli lora-diff --ckpt-a runs/post1_kk_r32_s1/checkpoints/step_500 --ckpt-b runs/post1_kk_sft_last_window_r32_from_post1_kk_r32_s1_s1/checkpoints/final
+
 make autopsy
 make plots
 make sync-up
