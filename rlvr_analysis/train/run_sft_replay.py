@@ -65,9 +65,9 @@ def load_rollout_records(
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    import torch  # ty: ignore[import-not-found]
-    from peft import PeftModel  # ty: ignore[import-not-found]
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # ty: ignore[import-not-found]
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     src_dir = Path(cfg.runs_root) / str(cfg.algo.source_run) / "rollouts_train"
     records = load_rollout_records(

@@ -87,3 +87,19 @@ python-version = "3.10"
 
 [tool.ty.src]
 include = ["rlvr_analysis", "tests"]
+
+[tool.ty.analysis]
+# Optional GPU-only runtime dependencies ([project.optional-dependencies].gpu)
+# are not installed in CPU-only local/CI environments.
+allowed-unresolved-imports = [
+    "torch",
+    "torch.**",
+    "transformers",
+    "transformers.**",
+    "peft",
+    "peft.**",
+    "vllm",
+    "vllm.**",
+    "safetensors",
+    "safetensors.**",
+]

@@ -20,8 +20,8 @@ from rlvr_analysis.eval.step0_audit import pass_at_k
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
-    from vllm.lora.request import LoRARequest  # ty: ignore[import-not-found]
+    from vllm import LLM, SamplingParams
+    from vllm.lora.request import LoRARequest
 
     task = str(cfg.task.name)
     eval_path = (

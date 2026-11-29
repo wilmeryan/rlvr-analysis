@@ -23,9 +23,9 @@ def validate_lora_targets(target_modules: list[str]) -> None:
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    import torch  # ty: ignore[import-not-found]
-    from peft import LoraConfig, TaskType, get_peft_model  # ty: ignore[import-not-found]
-    from transformers import AutoConfig, AutoModelForCausalLM  # ty: ignore[import-not-found]
+    import torch
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import AutoConfig, AutoModelForCausalLM
 
     target_modules = list(cfg.lora.target_modules)
     validate_lora_targets(target_modules)

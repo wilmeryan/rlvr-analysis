@@ -83,7 +83,7 @@ def _load_eval_questions(task: str) -> list[dict]:
 
 @hydra.main(version_base=None, config_path="../../configs", config_name="config")
 def main(cfg: DictConfig) -> None:
-    from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
+    from vllm import LLM, SamplingParams
 
     out_dir = Path(cfg.runs_root) / "step0_audit"
     out_dir.mkdir(parents=True, exist_ok=True)
