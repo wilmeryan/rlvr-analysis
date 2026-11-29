@@ -17,6 +17,7 @@ from rlvr_analysis.config import (
     HF_MATH500_REPO,
     HF_MATH_FALLBACK_REPO,
     HF_MATH_PRIMARY_REPO,
+    EnvSettings,
     PromptTemplate,
     TaskName,
     get_logger,
@@ -104,6 +105,7 @@ def stratify_math_500(
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
     """Download Hendrycks MATH train + MATH-500 and write verl Parquets."""
+    EnvSettings().apply_runtime_env(create_cache_dirs=True)
     from datasets import load_dataset
 
     tpl = PromptTemplate(cfg.task.template)

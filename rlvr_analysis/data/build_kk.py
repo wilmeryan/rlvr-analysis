@@ -19,6 +19,7 @@ from rlvr_analysis.config import (
     CONFIGS_DIR,
     HF_KK_PERTURBED_REPO,
     HF_KK_REPO,
+    EnvSettings,
     PerturbationSplit,
     PromptTemplate,
     TaskName,
@@ -410,6 +411,7 @@ def main(cfg: DictConfig) -> None:
         logger.info("Wrote %d synthetic smoke val puzzles -> %s", len(val_df), out_val)
         return
 
+    EnvSettings().apply_runtime_env(create_cache_dirs=True)
     from datasets import load_dataset
 
     hf_repo = str(cfg.task.get("hf_repo", HF_KK_REPO))

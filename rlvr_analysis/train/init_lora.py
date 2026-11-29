@@ -14,7 +14,7 @@ from pathlib import Path
 import hydra
 from omegaconf import DictConfig
 
-from rlvr_analysis.config import CONFIGS_DIR, FORBIDDEN_LORA_TARGETS, get_logger
+from rlvr_analysis.config import CONFIGS_DIR, FORBIDDEN_LORA_TARGETS, EnvSettings, get_logger
 
 logger = get_logger(__name__)
 
@@ -30,6 +30,7 @@ def validate_lora_targets(target_modules: list[str]) -> None:
 
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
+    EnvSettings().apply_runtime_env(create_cache_dirs=True)
     import torch
     from peft import LoraConfig, TaskType, get_peft_model
     from transformers import AutoConfig, AutoModelForCausalLM

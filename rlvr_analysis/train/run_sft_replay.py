@@ -205,12 +205,13 @@ def load_rollout_records(
 
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
+    settings = EnvSettings()
+    settings.apply_runtime_env(create_cache_dirs=True)
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     ws = WorkspacePaths.from_config(cfg)
-    settings = EnvSettings()
     replay_mode = ReplayMode(cfg.algo.mode)
     tpl = PromptTemplate(cfg.task.get("template", PromptTemplate.QWEN_MATH))
     window_steps = int(cfg.algo.get("window_steps", 16))

@@ -79,7 +79,8 @@ def main(cfg: DictConfig) -> None:
     ws.autopsy_dir.mkdir(parents=True, exist_ok=True)
 
     task = TaskName(cfg.task.name)
-    base_path = ws.evals_dir / f"{task}_base_n1" / "rollouts.jsonl"
+    base_eval_dir = ws.eval_run_dir(task=task, tag="base", n_samples=1)
+    base_path = base_eval_dir / "rollouts.jsonl"
     if not base_path.exists():
         logger.warning("Base eval not found at %s; run `make eval` first.", base_path)
         return
@@ -87,7 +88,7 @@ def main(cfg: DictConfig) -> None:
     base_recs = load_eval_jsonl(base_path)
     summary: dict[str, dict] = {}
     for run_eval in sorted(ws.evals_dir.glob(f"{task}_*_n1")):
-        if run_eval.name == f"{task}_base_n1":
+        if run_eval.name == base_eval_dir.name:
             continue
         rl_path = run_eval / "rollouts.jsonl"
         if not rl_path.exists():
@@ -100,13 +101,11 @@ def main(cfg: DictConfig) -> None:
             "flips": diff["flips"],
             "transitions": diff["transitions"],
         }
-        (ws.autopsy_dir / f"{run_eval.name}_flips.json").write_text(
+        ws.autopsy_flips_file(run_eval.name).write_text(
             json.dumps(diff, indent=2) + "\n", encoding="utf-8"
         )
 
-    (ws.autopsy_dir / f"{task}_summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
-    )
+    ws.autopsy_summary_file(task).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     logger.info("Wrote autopsy summaries -> %s", ws.autopsy_dir)
 
 

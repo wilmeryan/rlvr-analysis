@@ -19,12 +19,13 @@ Codebase for an ongoing **series of experiments and mechanistic interpretability
 # 1. Local CPU verification (no GPU required)
 uv sync --extra dev
 uv run rlvr --help
+uv run rlvr env
 make test
 make lint       # ruff check + ruff format --check + ty check
 uv run rlvr train --exp killswitch_kk --dry-run
 
 # 2. On Vast.ai 1x/2x H100-80GB (official verl + vLLM container)
-cp .env.example .env            # Add WANDB_API_KEY, HF_TOKEN, HF_BACKUP_REPO
+cp .env.example .env            # Fill credentials & CACHE_ROOT; inspect via `uv run rlvr env`
 cp EXPERIMENTS.md.example EXPERIMENTS.md
 make setup
 make step0-audit                # 10-min template audit -> inspect 30 rollouts
@@ -32,5 +33,26 @@ make data TEMPLATE=<winner>
 make init-lora                  # Save deterministic Step-0 A_0 adapters (excl lm_head)
 make killswitch INFRA=h100_1gpu # 3-hour Kill Switch (< $8)
 ```
+
+## Environment Variables (`.env`)
+
+All environment variables are loaded and validated automatically via `pydantic-settings` ([`EnvSettings`](rlvr_analysis/config.py); see [`.env.example`](.env.example)). Inspect resolved settings (with secrets masked) via `uv run rlvr env`:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `WANDB_API_KEY` | `None` | Weights & Biases API key (required when `logging.use_wandb=true`) |
+| `WANDB_ENTITY` | `None` | W&B team or username |
+| `WANDB_PROJECT` | `rlvr-analysis` | W&B project name |
+| `WANDB_MODE` | `online` | `online` \| `offline` \| `disabled` |
+| `HF_TOKEN` | `None` | HuggingFace token (avoids Hub rate limits; required for private sync) |
+| `HF_BACKUP_REPO` | `None` | Private HF dataset repo (`user/repo`) for checkpoint & rollout backup |
+| `HF_SYNC_ENABLED` | `1` | Auto-sync run artifacts to `HF_BACKUP_REPO` (`1`/`0` or `true`/`false`) |
+| `CACHE_ROOT` | `None` | Base cache dir (e.g. `/workspace/.cache`); auto-derives `HF_HOME`, `TORCH_HOME`, `VLLM_CACHE_ROOT`, `WANDB_DIR`, and `RAY_TMPDIR` unless individually set |
+| `CUDA_VISIBLE_DEVICES` | `None` | Optional GPU device pin (e.g. `0` or `0,1`) |
+| `VLLM_WORKER_MULTIPROC_METHOD` | `spawn` | Prevents CUDA fork re-init errors inside `vLLM` + `Ray` |
+| `TOKENIZERS_PARALLELISM` | `false` | Prevents Rust tokenizer fork deadlocks in Ray/DataLoader workers |
+| `HYDRA_FULL_ERROR` | `1` | Emits full stack traces on Hydra errors |
+| `PYTHONUNBUFFERED` | `1` | Unbuffered stdout streaming into `runs/<exp>/train.log` |
+| `LOG_LEVEL` | `INFO` | Console log level (`DEBUG` \| `INFO` \| `WARNING` \| `ERROR`) |
 
 See [experiments/post1_switch_vs_skill/prereg_spec.md](experiments/post1_switch_vs_skill/prereg_spec.md) for the locked Stage 0 Pre-Registration Spec and [AGENTS.md](AGENTS.md) for engineering invariants.

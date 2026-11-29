@@ -21,14 +21,15 @@ from rlvr_analysis.config import (
     ENDOFTEXT_TOKEN,
     IM_END_TOKEN,
     PASSTHROUGH_CHAT_TEMPLATE,
-    SYNC_SCRIPT_FILE,
     VERIFIER_FILE,
     AlgoName,
     EnvSettings,
     PromptTemplate,
     RunPaths,
+    SyncMode,
     WorkspacePaths,
     get_logger,
+    sync_hf_artifacts,
 )
 from rlvr_analysis.train.init_lora import validate_lora_targets
 from rlvr_analysis.train.telemetry import (
@@ -347,6 +348,7 @@ def main(cfg: DictConfig) -> None:
         sys.stdout.write("\n".join(lines) + "\n")
         return
 
+    settings.apply_runtime_env(create_cache_dirs=True)
     view_dir = prepare_verl_model_dir(
         hf_path=str(cfg.model.hf_path),
         template=PromptTemplate(cfg.task.template),
@@ -409,14 +411,17 @@ def main(cfg: DictConfig) -> None:
         )
         if exit_code == 0:
             paths.done_file.write_text("ok\n", encoding="utf-8")
-        if settings.resolve_hf_sync_enabled(cfg.logging.get("hf_sync_enabled")) and (
-            settings.resolve_hf_backup_repo(cfg.logging.get("hf_backup_repo"))
-        ):
-            subprocess.run(
-                ["bash", str(SYNC_SCRIPT_FILE), "push", str(paths.root)],
-                env=env,
-                check=False,
+        try:
+            sync_hf_artifacts(
+                SyncMode.PUSH,
+                subpath=paths.root,
+                repo=cfg.logging.get("hf_backup_repo"),
+                cfg_enabled=cfg.logging.get("hf_sync_enabled"),
+                settings=settings,
+                ws=ws,
             )
+        except Exception as exc:
+            logger.warning("HF Hub backup failed: %s", exc)
 
 
 if __name__ == "__main__":

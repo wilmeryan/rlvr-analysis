@@ -16,7 +16,6 @@ import yaml
 
 from rlvr_analysis.config import (
     DEFAULT_SWEEP_FILE,
-    HF_SYNC_IGNORE_PATTERNS,
     NOTEBOOK_GLOB,
     EnvSettings,
     PromptTemplate,
@@ -26,6 +25,7 @@ from rlvr_analysis.config import (
     TaskName,
     TaskTarget,
     WorkspacePaths,
+    sync_hf_artifacts,
 )
 
 app = typer.Typer(
@@ -325,6 +325,12 @@ def plots(
     _run_module("rlvr_analysis.plots.post1_figures", list(override or []))
 
 
+@app.command("env")
+def inspect_env() -> None:
+    """Print resolved `.env` & OS runtime settings (`EnvSettings`, secrets masked)."""
+    typer.echo(json.dumps(EnvSettings().masked_summary(), indent=2))
+
+
 @app.command()
 def sync(
     mode: Annotated[SyncMode, typer.Option("--mode", "-m", help="push or pull")] = SyncMode.PUSH,
@@ -336,46 +342,7 @@ def sync(
     ] = None,
 ) -> None:
     """Push or pull PEFT milestone adapters, gzipped rollouts, and metrics via private HF Hub."""
-    settings = EnvSettings()
-    if not settings.hf_sync_enabled:
-        typer.echo("[sync] HF_SYNC_ENABLED is false; skipping.")
-        return
-
-    repo_id = settings.resolve_hf_backup_repo(repo)
-    if not repo_id:
-        typer.echo("[sync] HF_BACKUP_REPO not set; skipping.", err=True)
-        return
-
-    from huggingface_hub import HfApi, snapshot_download
-
-    ws = WorkspacePaths()
-    api = HfApi(token=settings.hf_token)
-    ignore = list(HF_SYNC_IGNORE_PATTERNS)
-    if mode is SyncMode.PUSH:
-        api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
-        targets = [Path(subpath)] if subpath else [ws.init_adapters_dir, ws.runs_root]
-        for folder in targets:
-            if folder.exists():
-                api.upload_folder(
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    folder_path=str(folder),
-                    path_in_repo=str(folder),
-                    ignore_patterns=ignore,
-                )
-                typer.echo(f"[sync] Pushed {folder} -> hf://datasets/{repo_id}/{folder}")
-    else:
-        allow = (
-            [f"{subpath}/**"] if subpath else [f"{ws.init_adapters_dir}/**", f"{ws.runs_root}/**"]
-        )
-        snapshot_download(
-            repo_id=repo_id,
-            repo_type="dataset",
-            local_dir=".",
-            allow_patterns=allow,
-            token=settings.hf_token,
-        )
-        typer.echo(f"[sync] Pulled {allow} from hf://datasets/{repo_id}")
+    sync_hf_artifacts(mode=mode, subpath=subpath, repo=repo)
 
 
 @app.command()

@@ -751,19 +751,29 @@ def test_central_config_enums_paths_and_env_settings(
         "WANDB_API_KEY",
         "WANDB_ENTITY",
         "WANDB_PROJECT",
+        "WANDB_MODE",
         "HF_TOKEN",
         "HF_BACKUP_REPO",
         "HF_SYNC_ENABLED",
+        "CACHE_ROOT",
+        "HF_HOME",
+        "TORCH_HOME",
+        "VLLM_CACHE_ROOT",
+        "WANDB_DIR",
+        "RAY_TMPDIR",
     ):
         monkeypatch.delenv(key, raising=False)
 
     monkeypatch.chdir(tmp_path)
+    cache_base = tmp_path / "vast_cache"
     (tmp_path / ".env").write_text(
         "WANDB_API_KEY=\n"
         "WANDB_ENTITY=test-org\n"
         "WANDB_PROJECT=\n"
+        "HF_TOKEN=hf_super_secret_token\n"
         "HF_BACKUP_REPO=test-org/rlvr-backup\n"
-        "HF_SYNC_ENABLED=0\n",
+        "HF_SYNC_ENABLED=0\n"
+        f"CACHE_ROOT={cache_base}\n",
         encoding="utf-8",
     )
     settings = EnvSettings()
@@ -773,6 +783,20 @@ def test_central_config_enums_paths_and_env_settings(
     assert settings.hf_backup_repo == "test-org/rlvr-backup"
     assert settings.hf_sync_enabled is False
     assert settings.resolve_hf_sync_enabled(True) is True
+    assert "hf_super_secret_token" not in repr(settings)
+
+    rt_env = settings.to_runtime_env()
+    assert rt_env["HF_HOME"] == str(cache_base / "huggingface")
+    assert rt_env["VLLM_CACHE_ROOT"] == str(cache_base / "vllm")
+    assert rt_env["RAY_TMPDIR"] == str(cache_base / "ray")
+    assert rt_env["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
+    assert rt_env["TOKENIZERS_PARALLELISM"] == "false"
+    assert rt_env["HYDRA_FULL_ERROR"] == "1"
+    assert rt_env["PYTHONUNBUFFERED"] == "1"
+
+    masked = settings.masked_summary()
+    assert masked["HF_TOKEN"] == "set (***)"
+    assert masked["WANDB_API_KEY"] is None
 
     wb_env = settings.build_wandb_env(
         exp_group="post1_kk_r32",
@@ -783,3 +807,12 @@ def test_central_config_enums_paths_and_env_settings(
     assert wb_env["WANDB_ENTITY"] == "test-org"
     assert wb_env["WANDB_RUN_ID"] == "abcd1234"
     assert "WANDB_API_KEY" not in wb_env
+
+    from typer.testing import CliRunner
+
+    from rlvr_analysis.cli import app
+
+    res_env = CliRunner().invoke(app, ["env"])
+    assert res_env.exit_code == 0
+    assert "set (***)" in res_env.stdout
+    assert "hf_super_secret_token" not in res_env.stdout

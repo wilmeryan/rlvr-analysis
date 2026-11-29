@@ -14,6 +14,7 @@ from omegaconf import DictConfig
 from rlvr_analysis.config import (
     CONFIGS_DIR,
     PASS_K_GRID,
+    EnvSettings,
     PromptTemplate,
     TaskName,
     WorkspacePaths,
@@ -45,6 +46,7 @@ def compute_pass_at_k_curve(
 
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
+    EnvSettings().apply_runtime_env(create_cache_dirs=True)
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
 
@@ -128,7 +130,14 @@ def main(cfg: DictConfig) -> None:
         if use_lora
         else "base"
     )
-    out_dir = ws.evals_dir / f"{task}_{tag}{mask_suffix}{split_suffix}{tok_suffix}_n{n_samples}"
+    out_dir = ws.eval_run_dir(
+        task=task,
+        tag=tag,
+        n_samples=n_samples,
+        mask_suffix=mask_suffix,
+        split_suffix=split_suffix,
+        tok_suffix=tok_suffix,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bucket_scores: dict[str, list[float]] = defaultdict(list)

@@ -19,6 +19,7 @@ from rlvr_analysis.config import (
     CONFIGS_DIR,
     HF_KK_REPO,
     HF_MATH500_REPO,
+    EnvSettings,
     PromptTemplate,
     TaskName,
     WorkspacePaths,
@@ -104,6 +105,7 @@ def _load_eval_questions(task: TaskName, ws: WorkspacePaths) -> list[dict]:
 
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
 def main(cfg: DictConfig) -> None:
+    EnvSettings().apply_runtime_env(create_cache_dirs=True)
     from vllm import LLM, SamplingParams
 
     ws = WorkspacePaths.from_config(cfg)

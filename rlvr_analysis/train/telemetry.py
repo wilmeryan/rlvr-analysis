@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from rlvr_analysis.config import ATTN_LORA_MODULES, MLP_LORA_MODULES, LoraMaskKind
+from rlvr_analysis.config import ATTN_LORA_MODULES, MLP_LORA_MODULES, LoraMaskKind, RunPaths
 
 _LORA_KEY_RE = re.compile(r"^(?P<prefix>.+?)\.lora_(?P<ab>[AB])(?:\.[^.]+)?\.weight$")
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(?P<layer>\d+)(?:\.|$)")
@@ -247,7 +247,8 @@ def archive_and_prune_checkpoints(
 
     step_pairs.sort(key=lambda x: x[0])
     max_step, max_dir = step_pairs[-1]
-    step0_dir = ckpt_dir / "step_0"
+    run_paths = RunPaths(ckpt_dir.parent)
+    step0_dir = run_paths.step0_dir
     processed: list[int] = []
 
     to_process = step_pairs if is_final else step_pairs[:-1]
@@ -257,14 +258,14 @@ def archive_and_prune_checkpoints(
             if lora_stats_path is not None:
                 append_lora_stats_if_missing(lora_stats_path, step0_dir, adapter_src, step)
             if step in milestone_steps:
-                dst = ckpt_dir / f"step_{step}"
+                dst = run_paths.step_ckpt_dir(step)
                 if not dst.exists():
                     shutil.copytree(adapter_src, dst)
         processed.append(step)
         if step < max_step:
             shutil.rmtree(step_dir, ignore_errors=True)
 
-    latest_dir = ckpt_dir / "latest"
+    latest_dir = run_paths.latest_ckpt_dir
     if is_final and max_dir.exists():
         if latest_dir.is_symlink() or latest_dir.is_file():
             latest_dir.unlink()
@@ -278,8 +279,9 @@ def archive_and_prune_checkpoints(
         ).exists():
             if lora_stats_path is not None:
                 append_lora_stats_if_missing(lora_stats_path, step0_dir, max_adapter, max_step)
-            if max_step in milestone_steps and not (ckpt_dir / f"step_{max_step}").exists():
-                shutil.copytree(max_adapter, ckpt_dir / f"step_{max_step}")
+            max_dst = run_paths.step_ckpt_dir(max_step)
+            if max_step in milestone_steps and not max_dst.exists():
+                shutil.copytree(max_adapter, max_dst)
 
     return processed
 

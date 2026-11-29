@@ -1,4 +1,4 @@
-"""Centralized enums, constants, workspace/run path layout, logging, and Pydantic EnvSettings."""
+"""Centralized enums, constants, workspace/run path layout, logging, HF sync, and Pydantic EnvSettings."""
 
 from __future__ import annotations
 
@@ -91,7 +91,6 @@ PACKAGE_ROOT: Final[Path] = Path(__file__).resolve().parent
 REPO_ROOT: Final[Path] = PACKAGE_ROOT.parent
 CONFIGS_DIR: Final[Path] = REPO_ROOT / "configs"
 VERIFIER_FILE: Final[Path] = PACKAGE_ROOT / "data" / "verifiers.py"
-SYNC_SCRIPT_FILE: Final[Path] = REPO_ROOT / "scripts" / "sync_hf.sh"
 DEFAULT_SWEEP_FILE: Final[Path] = REPO_ROOT / "experiments" / "post1_switch_vs_skill" / "sweep.yaml"
 POST1_FIGURES_DIR: Final[Path] = REPO_ROOT / "experiments" / "post1_switch_vs_skill" / "figures"
 NOTEBOOK_GLOB: Final[str] = "experiments/**/notebooks/*.ipynb"
@@ -213,9 +212,27 @@ class WorkspacePaths:
     def evals_dir(self) -> Path:
         return self.runs_root / "evals"
 
+    def eval_run_dir(
+        self,
+        *,
+        task: TaskName | str,
+        tag: str,
+        n_samples: int,
+        mask_suffix: str = "",
+        split_suffix: str = "",
+        tok_suffix: str = "",
+    ) -> Path:
+        return self.evals_dir / f"{task}_{tag}{mask_suffix}{split_suffix}{tok_suffix}_n{n_samples}"
+
     @property
     def autopsy_dir(self) -> Path:
         return self.runs_root / "autopsy"
+
+    def autopsy_flips_file(self, eval_name: str) -> Path:
+        return self.autopsy_dir / f"{eval_name}_flips.json"
+
+    def autopsy_summary_file(self, task: TaskName | str) -> Path:
+        return self.autopsy_dir / f"{task}_summary.json"
 
     @property
     def step0_audit_dir(self) -> Path:
@@ -254,7 +271,7 @@ class WorkspacePaths:
 # Environment Configuration (pydantic-settings)
 # ---------------------------------------------------------------------------
 class EnvSettings(BaseSettings):
-    """Typed environment & `.env` configuration loaded via `pydantic-settings`."""
+    """Typed `.env` & OS environment configuration for tracking, caches, and GPU/Ray runtime."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -262,15 +279,33 @@ class EnvSettings(BaseSettings):
         extra="ignore",
     )
 
-    wandb_api_key: str | None = Field(default=None, validation_alias="WANDB_API_KEY")
+    # 1. Tracking & HuggingFace Hub credentials (repr=False prevents accidental secret logging)
+    wandb_api_key: str | None = Field(default=None, validation_alias="WANDB_API_KEY", repr=False)
     wandb_entity: str | None = Field(default=None, validation_alias="WANDB_ENTITY")
     wandb_project: str = Field(default="rlvr-analysis", validation_alias="WANDB_PROJECT")
+    wandb_mode: str = Field(default="online", validation_alias="WANDB_MODE")
 
-    hf_token: str | None = Field(default=None, validation_alias="HF_TOKEN")
+    hf_token: str | None = Field(default=None, validation_alias="HF_TOKEN", repr=False)
     hf_backup_repo: str | None = Field(default=None, validation_alias="HF_BACKUP_REPO")
     hf_sync_enabled: bool = Field(default=True, validation_alias="HF_SYNC_ENABLED")
 
+    # 2. Disk & cache directories (CACHE_ROOT auto-derives sub-caches unless overridden)
     cache_root: Path | None = Field(default=None, validation_alias="CACHE_ROOT")
+    hf_home: Path | None = Field(default=None, validation_alias="HF_HOME")
+    torch_home: Path | None = Field(default=None, validation_alias="TORCH_HOME")
+    vllm_cache_root: Path | None = Field(default=None, validation_alias="VLLM_CACHE_ROOT")
+    wandb_dir: Path | None = Field(default=None, validation_alias="WANDB_DIR")
+    ray_tmpdir: Path | None = Field(default=None, validation_alias="RAY_TMPDIR")
+
+    # 3. Distributed / GPU runtime stability (`verl` + `vLLM` + `Ray` + `Hydra`)
+    cuda_visible_devices: str | None = Field(default=None, validation_alias="CUDA_VISIBLE_DEVICES")
+    vllm_worker_multiproc_method: str = Field(
+        default="spawn", validation_alias="VLLM_WORKER_MULTIPROC_METHOD"
+    )
+    tokenizers_parallelism: str = Field(default="false", validation_alias="TOKENIZERS_PARALLELISM")
+    hydra_full_error: str = Field(default="1", validation_alias="HYDRA_FULL_ERROR")
+    pythonunbuffered: str = Field(default="1", validation_alias="PYTHONUNBUFFERED")
+    log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
 
     @field_validator(
         "wandb_api_key",
@@ -278,6 +313,12 @@ class EnvSettings(BaseSettings):
         "hf_token",
         "hf_backup_repo",
         "cache_root",
+        "hf_home",
+        "torch_home",
+        "vllm_cache_root",
+        "wandb_dir",
+        "ray_tmpdir",
+        "cuda_visible_devices",
         mode="before",
     )
     @classmethod
@@ -286,11 +327,29 @@ class EnvSettings(BaseSettings):
             return None
         return v
 
-    @field_validator("wandb_project", mode="before")
+    @field_validator(
+        "wandb_project",
+        "wandb_mode",
+        "vllm_worker_multiproc_method",
+        "tokenizers_parallelism",
+        "hydra_full_error",
+        "pythonunbuffered",
+        "log_level",
+        mode="before",
+    )
     @classmethod
-    def _default_project_if_blank(cls, v: Any) -> Any:
+    def _fallback_to_default_if_blank(cls, v: Any, info: Any) -> Any:
         if isinstance(v, str) and not v.strip():
-            return "rlvr-analysis"
+            defaults = {
+                "wandb_project": "rlvr-analysis",
+                "wandb_mode": "online",
+                "vllm_worker_multiproc_method": "spawn",
+                "tokenizers_parallelism": "false",
+                "hydra_full_error": "1",
+                "pythonunbuffered": "1",
+                "log_level": "INFO",
+            }
+            return defaults[str(info.field_name)]
         return v
 
     def resolve_wandb_project(self, cfg_val: Any = None) -> str:
@@ -315,6 +374,55 @@ class EnvSettings(BaseSettings):
             return cfg_val
         return str(cfg_val).strip().lower() in ("1", "true", "yes", "on")
 
+    def resolved_cache_dirs(self) -> dict[str, Path]:
+        """Resolve cache directories from explicit envvars or `CACHE_ROOT` subpaths."""
+        mapping = {
+            "HF_HOME": (self.hf_home, "huggingface"),
+            "TORCH_HOME": (self.torch_home, "torch"),
+            "VLLM_CACHE_ROOT": (self.vllm_cache_root, "vllm"),
+            "WANDB_DIR": (self.wandb_dir, "wandb"),
+            "RAY_TMPDIR": (self.ray_tmpdir, "ray"),
+        }
+        out: dict[str, Path] = {}
+        for env_key, (explicit, subdir) in mapping.items():
+            if explicit is not None:
+                out[env_key] = explicit
+            elif self.cache_root is not None:
+                out[env_key] = self.cache_root / subdir
+        return out
+
+    def to_runtime_env(self) -> dict[str, str]:
+        """Serialize resolved runtime, cache, and credential settings as an envvar dict."""
+        env_map: dict[str, str] = {
+            "WANDB_PROJECT": self.wandb_project,
+            "WANDB_MODE": self.wandb_mode,
+            "VLLM_WORKER_MULTIPROC_METHOD": self.vllm_worker_multiproc_method,
+            "TOKENIZERS_PARALLELISM": self.tokenizers_parallelism,
+            "HYDRA_FULL_ERROR": self.hydra_full_error,
+            "PYTHONUNBUFFERED": self.pythonunbuffered,
+        }
+        if self.wandb_api_key:
+            env_map["WANDB_API_KEY"] = self.wandb_api_key
+        if self.wandb_entity:
+            env_map["WANDB_ENTITY"] = self.wandb_entity
+        if self.hf_token:
+            env_map["HF_TOKEN"] = self.hf_token
+        if self.hf_backup_repo:
+            env_map["HF_BACKUP_REPO"] = self.hf_backup_repo
+        if self.cuda_visible_devices:
+            env_map["CUDA_VISIBLE_DEVICES"] = self.cuda_visible_devices
+        for k, path in self.resolved_cache_dirs().items():
+            env_map[k] = str(path)
+        return env_map
+
+    def apply_runtime_env(self, create_cache_dirs: bool = False) -> None:
+        """Populate unset `os.environ` keys from `.env`/defaults so in-process HF/vLLM/W&B calls see them."""
+        if create_cache_dirs:
+            for path in self.resolved_cache_dirs().values():
+                path.mkdir(parents=True, exist_ok=True)
+        for k, v in self.to_runtime_env().items():
+            os.environ.setdefault(k, v)
+
     def build_wandb_env(
         self,
         *,
@@ -326,6 +434,7 @@ class EnvSettings(BaseSettings):
     ) -> dict[str, str]:
         env_updates: dict[str, str] = {
             "WANDB_PROJECT": self.resolve_wandb_project(cfg_project),
+            "WANDB_MODE": self.wandb_mode,
             "WANDB_RUN_GROUP": exp_group,
             "WANDB_TAGS": ",".join(tags),
             "WANDB_RESUME": "allow",
@@ -341,31 +450,114 @@ class EnvSettings(BaseSettings):
 
     def build_subprocess_env(self, updates: dict[str, str] | None = None) -> dict[str, str]:
         env = os.environ.copy()
-        if self.hf_token and "HF_TOKEN" not in env:
-            env["HF_TOKEN"] = self.hf_token
-        if self.wandb_api_key and "WANDB_API_KEY" not in env:
-            env["WANDB_API_KEY"] = self.wandb_api_key
+        for k, v in self.to_runtime_env().items():
+            env.setdefault(k, v)
         if updates:
             env.update(updates)
         return env
 
+    def masked_summary(self) -> dict[str, Any]:
+        """Return human-readable resolved settings with secret tokens masked."""
+        caches = {k: str(v) for k, v in self.resolved_cache_dirs().items()}
+        return {
+            "WANDB_PROJECT": self.wandb_project,
+            "WANDB_ENTITY": self.wandb_entity,
+            "WANDB_MODE": self.wandb_mode,
+            "WANDB_API_KEY": "set (***)" if self.wandb_api_key else None,
+            "HF_TOKEN": "set (***)" if self.hf_token else None,
+            "HF_BACKUP_REPO": self.hf_backup_repo,
+            "HF_SYNC_ENABLED": self.hf_sync_enabled,
+            "CACHE_ROOT": str(self.cache_root) if self.cache_root else None,
+            "RESOLVED_CACHES": caches,
+            "CUDA_VISIBLE_DEVICES": self.cuda_visible_devices,
+            "VLLM_WORKER_MULTIPROC_METHOD": self.vllm_worker_multiproc_method,
+            "TOKENIZERS_PARALLELISM": self.tokenizers_parallelism,
+            "HYDRA_FULL_ERROR": self.hydra_full_error,
+            "PYTHONUNBUFFERED": self.pythonunbuffered,
+            "LOG_LEVEL": self.log_level,
+        }
+
 
 # ---------------------------------------------------------------------------
-# Structured Logging
+# Structured Logging & Shared Artifact Sync
 # ---------------------------------------------------------------------------
-def configure_logging(level: int = logging.INFO) -> None:
+def configure_logging(level: int | str | None = None) -> None:
     """Configure consistent console logging across CLI and Hydra entrypoints."""
+    resolved = level if level is not None else os.environ.get("LOG_LEVEL", "INFO")
+    lvl = (
+        getattr(logging, str(resolved).upper(), logging.INFO)
+        if isinstance(resolved, str)
+        else resolved
+    )
     root = logging.getLogger()
     if not root.handlers:
         logging.basicConfig(
-            level=level,
+            level=lvl,
             format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
             datefmt="%H:%M:%S",
         )
     else:
-        root.setLevel(level)
+        root.setLevel(lvl)
 
 
 def get_logger(name: str) -> logging.Logger:
     configure_logging()
     return logging.getLogger(name)
+
+
+def sync_hf_artifacts(
+    mode: SyncMode | str = SyncMode.PUSH,
+    *,
+    subpath: str | Path | None = None,
+    repo: str | None = None,
+    cfg_enabled: Any = None,
+    settings: EnvSettings | None = None,
+    ws: WorkspacePaths | None = None,
+) -> bool:
+    """Push or pull milestone PEFT adapters, rollouts, and metrics directly via HuggingFace Hub API."""
+    log = get_logger(__name__)
+    env_cfg = settings or EnvSettings()
+    if not env_cfg.resolve_hf_sync_enabled(cfg_enabled):
+        log.info("HF_SYNC_ENABLED is false; skipping artifact sync.")
+        return False
+
+    repo_id = env_cfg.resolve_hf_backup_repo(repo)
+    if not repo_id:
+        log.warning("HF_BACKUP_REPO not set; skipping artifact sync.")
+        return False
+
+    from huggingface_hub import HfApi, snapshot_download
+
+    workspace = ws or WorkspacePaths()
+    sync_mode = SyncMode(mode)
+    api = HfApi(token=env_cfg.hf_token)
+    ignore = list(HF_SYNC_IGNORE_PATTERNS)
+
+    if sync_mode is SyncMode.PUSH:
+        api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
+        targets = [Path(subpath)] if subpath else [workspace.init_adapters_dir, workspace.runs_root]
+        for folder in targets:
+            if folder.exists():
+                api.upload_folder(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    folder_path=str(folder),
+                    path_in_repo=str(folder),
+                    ignore_patterns=ignore,
+                )
+                log.info("Pushed %s -> hf://datasets/%s/%s", folder, repo_id, folder)
+    else:
+        allow = (
+            [f"{subpath}/**"]
+            if subpath
+            else [f"{workspace.init_adapters_dir}/**", f"{workspace.runs_root}/**"]
+        )
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=".",
+            allow_patterns=allow,
+            token=env_cfg.hf_token,
+        )
+        log.info("Pulled %s from hf://datasets/%s", allow, repo_id)
+    return True
