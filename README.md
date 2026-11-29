@@ -1,5 +1,9 @@
 # `rlvr-analysis` — Switch vs. Skill in RLVR
 
+[![CI](https://github.com/wilmeryan/rlvr-analysis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wilmeryan/rlvr-analysis/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+
 Reproducible RLVR research codebase for the 3-post **Switch vs. Skill in RLVR** series:
 1. **Post 1 (Capacity & Rollouts):** Unbiased Dr. GRPO (`r=1` vs. `r=32` LoRA) on high-prior `MATH` vs. low-prior `Knights & Knaves` (`Qwen3-8B-Base`, BF16, `verl` + vLLM).
 2. **Post 2 (White-Box Causal Model Diffing):** Zero new RL — `cos(a_final, a_0)` rotation, token-level KL vs. entropy, `Δlogit[EOS]=0`, layer-band toggling, static steering vectors, and Online Dr. GRPO vs. MLE SFT replay.
