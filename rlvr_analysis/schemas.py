@@ -25,6 +25,7 @@ from rlvr_analysis.constants import (
     UNKNOWN_LABEL,
     ChatRole,
     FailureMode,
+    LayerBand,
     is_pass,
 )
 from rlvr_analysis.io_utils import JsonRow
@@ -216,6 +217,101 @@ class LoraDiffRow(Record):
 class LoraMaskSummary(Record):
     kept_modules: int
     zeroed_modules: int
+
+
+class SvdModuleStepRow(Record):
+    """Per-(step, layer, module) thin-QR SVD spectrum, lock-in, and A_0-escape row."""
+
+    step: int
+    layer: int
+    band: LayerBand
+    module: str
+    rank: int
+    alpha: float
+    frobenius_norm: Rounded6
+    singular_values: list[float]
+    track1_energy_frac: Rounded6
+    cum_energy_top1: Rounded6
+    cum_energy_top2: Rounded6
+    cum_energy_top4: Rounded6
+    cum_energy_top8: Rounded6
+    r_eff: Rounded6
+    abs_cos_u_to_final: dict[str, Rounded6]
+    abs_cos_v_to_final: dict[str, Rounded6]
+    abs_cos_u_step: dict[str, Rounded6 | None]
+    subspace_overlap_u_to_final: dict[str, Rounded6]
+    raw_a_cos_to_a0: Rounded6 | None = None
+    a0_subspace_energy_frac: Rounded6 | None = None
+
+
+class SvdCompareRow(Record):
+    """Per-(layer, module) comparison of two runs' final SVD modes (e.g. GRPO vs. MLE SFT)."""
+
+    layer: int
+    band: LayerBand
+    module: str
+    abs_cos_u1: Rounded6
+    abs_cos_v1: Rounded6
+    subspace_overlap_u: dict[str, Rounded6]
+    r_eff_a: Rounded6
+    r_eff_b: Rounded6
+    track1_energy_a: Rounded6
+    track1_energy_b: Rounded6
+
+
+class SvdBridgeStratumStats(Record):
+    """Per-stratum metrics for one static LoRA bridge variant."""
+
+    n_prompts: int
+    pass_at_1: Rounded4 = Field(alias="pass@1")
+    pass_at_8: Rounded4 = Field(alias="pass@8")
+    parse_ok_rate: Rounded4
+    failure_modes: dict[str, int]
+
+
+class SvdBridgeVariantSummary(Record):
+    """Aggregated evaluation summary for one static LoRA bridge variant."""
+
+    variant: str
+    overall: SvdBridgeStratumStats
+    by_stratum: dict[str, SvdBridgeStratumStats]
+
+
+class SvdBridgeSummary(Record):
+    """Full summary JSON contract for `rlvr eval-svd-bridge` (including null control)."""
+
+    task: str
+    val_file: str
+    adapter: str
+    mid_band: tuple[int, int]
+    track1_scale: float
+    chord_scale: float
+    n_samples: int
+    sampling_temperature: float = 1.0
+    sampling_top_p: float = 1.0
+    sampling_seed: int | None = None
+    null_sampling_seed: int | None = None
+    variant_seeds: dict[str, int] | None = None
+    n_prompts: int
+    stratum_counts: dict[str, int]
+    variants: dict[str, SvdBridgeVariantSummary]
+    unlocked_count: int
+    unlocked_frac: Rounded4
+    null_unlocked_count: int | None = None
+    null_unlocked_frac: Rounded4 | None = None
+    net_unlocked_frac: Rounded4 | None = None
+    oracle_routed_pass_at_1: Rounded4 = Field(alias="oracle_routed_pass@1")
+    oracle_routed_pass_at_8: Rounded4 = Field(alias="oracle_routed_pass@8")
+    null_oracle_routed_pass_at_1: Rounded4 | None = Field(
+        default=None, alias="null_oracle_routed_pass@1"
+    )
+    null_oracle_routed_pass_at_8: Rounded4 | None = Field(
+        default=None, alias="null_oracle_routed_pass@8"
+    )
+    net_oracle_gain_pass_at_1: Rounded4 | None = Field(default=None, alias="net_oracle_gain_pass@1")
+    net_oracle_gain_pass_at_8: Rounded4 | None = Field(default=None, alias="net_oracle_gain_pass@8")
+    oracle_routed_by_stratum: dict[str, dict[str, Rounded4]]
+    null_oracle_routed_by_stratum: dict[str, dict[str, Rounded4]] | None = None
 
 
 # ---------------------------------------------------------------------------

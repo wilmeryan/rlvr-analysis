@@ -36,6 +36,7 @@ from rlvr_analysis.constants import (
     SMOKE_MODEL_PRESET,
     SMOKE_RUN_NAME,
     SMOKE_SFT_RUN_NAME,
+    SVD_BRIDGE_CHORD_SCALE,
     TEXT_ENCODING,
     AlgoName,
     LoraPreset,
@@ -382,6 +383,146 @@ def plots(
 ) -> None:
     """Render Post 1 headline SVGs (Figs 1–4) from logged eval summaries & metrics."""
     _run_module(PipelineModule.PLOTS, list(override or []))
+
+
+@app.command("svd-tracks")
+def svd_tracks(
+    run: Annotated[
+        str, typer.Option("--run", "-r", help="Run directory name under runs/")
+    ] = DEFAULT_SOURCE_RUN,
+    compare_run: Annotated[
+        str | None,
+        typer.Option(
+            "--compare-run", help="Optional second run to compare final SVD modes against"
+        ),
+    ] = None,
+    with_readout: Annotated[
+        bool,
+        typer.Option(
+            "--with-readout/--no-with-readout",
+            help="Run frozen-lm_head logit-lens and prompt-firing readout",
+        ),
+    ] = False,
+    eval_rollouts: Annotated[
+        str | None,
+        typer.Option(
+            "--eval-rollouts",
+            help="Optional explicit n>=8 eval rollouts.jsonl path for --with-readout firing join",
+        ),
+    ] = None,
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Compute exact thin-QR SVD trajectories, directional lock-in, and A_0 escape diagnostics."""
+    _run_module(
+        PipelineModule.SVD_TRACKS,
+        [
+            "hydra.output_subdir=null",
+            "hydra.run.dir=${runs_root}/_hydra/svd_tracks",
+            hydra_override("+svd.run", run),
+            hydra_override("+svd.compare_run", compare_run),
+            hydra_override("+svd.with_readout", with_readout),
+            hydra_override("+svd.eval_rollouts", eval_rollouts),
+            *(override or []),
+        ],
+    )
+
+
+@app.command("eval-svd-bridge")
+def eval_svd_bridge(
+    adapter: Annotated[
+        str, typer.Option("--adapter", "-a", help="Finished PEFT r=32 checkpoint directory")
+    ],
+    task: Annotated[
+        TaskName, typer.Option("--task", "-t", help="Task to evaluate (math | kk)")
+    ] = TaskName.KK,
+    n_samples: Annotated[
+        int, typer.Option("--n-samples", "-n", help="Samples per prompt (>= 8; default 8)")
+    ] = 8,
+    mid_start: Annotated[
+        int | None,
+        typer.Option("--mid-start", help="Optional override for middle-band start layer"),
+    ] = None,
+    mid_end: Annotated[
+        int | None, typer.Option("--mid-end", help="Optional override for middle-band end layer")
+    ] = None,
+    track1_scale: Annotated[
+        float, typer.Option("--track1-scale", help="Track-1 scale factor (default 0.0 = muted)")
+    ] = 0.0,
+    chord_scale: Annotated[
+        float, typer.Option("--chord-scale", help="Global 1D chord scale (default 0.4)")
+    ] = SVD_BRIDGE_CHORD_SCALE,
+    seed: Annotated[
+        int | None,
+        typer.Option(
+            "--seed",
+            "-s",
+            help=(
+                "Sampling seed for `full`; every other variant gets its own independent seed "
+                "(seed + 100 * variant index; null control uses seed + 1000)"
+            ),
+        ),
+    ] = None,
+    val_file: Annotated[
+        str | None, typer.Option("--val-file", help="Optional custom validation parquet path")
+    ] = None,
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Evaluate static Track-1 muting and chord dimmer LoRA interventions via multi-LoRA vLLM."""
+    _run_module(
+        PipelineModule.EVAL_SVD_BRIDGE,
+        [
+            "hydra.output_subdir=null",
+            "hydra.run.dir=${runs_root}/_hydra/eval_svd_bridge",
+            hydra_override("task", task),
+            hydra_override("+bridge.adapter_path", adapter),
+            hydra_override("+bridge.n_samples", n_samples),
+            hydra_override("+bridge.mid_start", mid_start),
+            hydra_override("+bridge.mid_end", mid_end),
+            hydra_override("+bridge.track1_scale", track1_scale),
+            hydra_override("+bridge.chord_scale", chord_scale),
+            hydra_override("+bridge.seed", seed),
+            hydra_override("+bridge.val_file", val_file),
+            *(override or []),
+        ],
+    )
+
+
+@app.command("svd-plots")
+def svd_plots(
+    run: Annotated[
+        str, typer.Option("--run", "-r", help="Run directory name under runs/")
+    ] = DEFAULT_SOURCE_RUN,
+    bridge_summary: Annotated[
+        str | None,
+        typer.Option("--bridge-summary", help="Optional path to eval-svd-bridge summary.json"),
+    ] = None,
+    out_dir: Annotated[
+        str | None,
+        typer.Option("--out-dir", help="Optional output directory (defaults to Post 1 figures/)"),
+    ] = None,
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
+) -> None:
+    """Render publication-grade Fig 5 (`fig5_svd_tracks_bridge.{svg,png}`)."""
+    _run_module(
+        PipelineModule.SVD_PLOTS,
+        [
+            "hydra.output_subdir=null",
+            "hydra.run.dir=${runs_root}/_hydra/svd_plots",
+            hydra_override("+svd_plots.run", run),
+            hydra_override("+svd_plots.bridge_summary", bridge_summary),
+            hydra_override("+svd_plots.out_dir", out_dir),
+            *(override or []),
+        ],
+    )
 
 
 @app.command("env")

@@ -371,3 +371,175 @@ def test_sft_replay_rerun_clears_stale_lora_stats_and_done(
     assert len(stats) == len(EXPECTED_TARGETS) * N_LAYERS
     assert all(s["norm_B"] < 999.0 for s in stats)
     assert paths.done_file.read_text() == "ok\n"
+
+
+# ---------------------------------------------------------------------------
+# White-box SVD tracks (PyTorch path + --with-readout) & PEFT reload
+# ---------------------------------------------------------------------------
+def test_svd_tracks_torch_readout_and_peft_reload(
+    init_adapter_dir: Path,
+    tiny_model_dir: Path,
+    run_entrypoint: Callable[..., DictConfig],
+) -> None:
+    import peft
+
+    from rlvr_analysis.autopsy.svd_tracks import analyze_svd_trajectory, compute_lora_qr_svd
+    from rlvr_analysis.config import WorkspacePaths
+    from rlvr_analysis.constants import SvdBridgeVariant
+    from rlvr_analysis.eval.eval_svd_bridge import build_modified_lora_adapter
+    from rlvr_analysis.schemas import (
+        ChatMessage,
+        DatasetRow,
+        KKExtraInfo,
+        RewardModelSpec,
+        dataset_frame,
+    )
+
+    # 1. Exact PyTorch thin-QR SVD check against dense torch.linalg.svd
+    torch.manual_seed(123)
+    b_t = torch.randn(32, RANK, dtype=torch.float32)
+    a_t = torch.randn(RANK, 24, dtype=torch.float32)
+    scale = 32.0 / RANK
+    u_t, s_t, v_t = compute_lora_qr_svd(b_t, a_t, scale)
+    u_ref, s_ref, vh_ref = torch.linalg.svd(scale * (b_t @ a_t), full_matrices=False)
+    assert float(torch.linalg.norm(s_t - s_ref[:RANK]) / torch.linalg.norm(s_ref[:RANK])) < 1e-5
+    outer_qr = s_t[0] * torch.outer(u_t[:, 0], v_t[:, 0])
+    outer_ref = s_ref[0] * torch.outer(u_ref[:, 0], vh_ref[0, :])
+    assert float(torch.linalg.norm(outer_qr - outer_ref) / torch.linalg.norm(outer_ref)) < 1e-5
+
+    # 2. Train a 2-milestone SFT run on the tiny Qwen3 model to get real PEFT checkpoints
+    _write_source_rollouts("src_run", n_steps=3)
+    cfg = run_entrypoint(
+        run_sft_replay,
+        *SFT_OVERRIDES,
+        "algo.mode=chrono",
+        "task.milestone_steps=[0,2,3]",
+        "exp_name=svd_readout_run",
+    )
+    paths = RunPaths.from_config(cfg)
+    ws = WorkspacePaths.from_config(cfg)
+
+    # 3. Build a tiny val.parquet + matching n=8 eval rollouts for firing-by-stratum join
+    val_rows = [
+        DatasetRow(
+            data_source="kk",
+            prompt=[ChatMessage(role="user", content=q)],
+            prompt_text=render_prompt(q, task="kk", template="qwen_math"),
+            ability="logic",
+            reward_model=RewardModelSpec(ground_truth='{"Alice": "knight", "Bob": "knave"}'),
+            extra_info=KKExtraInfo(
+                prompt_id=f"kk_val_{idx:04d}",
+                split="val",
+                difficulty="n=2",
+                n_people=2,
+                signature=f"sig_{idx}",
+                question=q,
+            ),
+        )
+        for idx, q in enumerate(QUESTIONS)
+    ]
+    val_file = Path("data/processed/tiny_val.parquet")
+    val_file.parent.mkdir(parents=True, exist_ok=True)
+    dataset_frame(val_rows).to_parquet(val_file, index=False)
+
+    eval_dir = ws.evals_dir / "kk_svd_readout_run_step_3_n8"
+    eval_rollouts = []
+    for idx, row in enumerate(val_rows):
+        n_correct = 6 if idx < 2 else 0  # 2 routine_solved, 2 zero_hit_0of8
+        for s_idx in range(8):
+            eval_rollouts.append(
+                {
+                    "prompt_id": row.extra_info.prompt_id,
+                    "sample_idx": s_idx,
+                    "reward": 1.0 if s_idx < n_correct else 0.0,
+                }
+            )
+    write_jsonl(eval_dir / "rollouts.jsonl", eval_rollouts)
+
+    # 4. Run analyze_svd_trajectory with real frozen-lm_head logit-lens & forward pre-hooks
+    svd_rows, summary = analyze_svd_trajectory(
+        paths.root,
+        with_readout=True,
+        hf_model_path=str(tiny_model_dir),
+        val_file=val_file,
+        ws=ws,
+        max_readout_prompts=4,
+    )
+    assert len(svd_rows) == 2 * len(EXPECTED_TARGETS) * N_LAYERS
+    assert summary["steps"] == [2, 3]
+    assert summary["readout"]["enabled"] is True
+    assert summary["readout"]["hidden_state_source"] == "base_model"
+    assert summary["readout"]["final_norm_gain_folded"] is True
+    assert summary["readout"]["eval_rollouts_file"] == str(eval_dir / "rollouts.jsonl")
+    assert summary["readout"]["n_prompts"] == 4
+    assert summary["readout"]["n_matched_pass8_prompts"] == 4
+    firing = summary["readout"]["firing_by_stratum"]
+    assert set(firing.keys()) == {"routine_solved", "zero_hit_0of8"}
+    for stats_map in firing.values():
+        assert stats_map["track1_abs_vh"] > 0.0
+        assert stats_map["track2_abs_vh"] > 0.0
+
+    md_text = paths.logit_lens_tracks_file.read_text(encoding="utf-8")
+    assert "Promoted:" in md_text
+    assert "Suppressed:" in md_text
+    assert "`o_proj`" in md_text
+    assert "`down_proj`" in md_text
+    assert "unadapted base model" in md_text
+    assert "Prompt Firing Magnitude" in md_text
+
+    # 4b. Mismatched hidden dimension in --with-readout fails loudly instead of silent skip
+    from rlvr_analysis.autopsy.svd_tracks import run_logit_lens_and_prompt_readout
+
+    bad_svd = {
+        "base_model.model.model.layers.0.mlp.down_proj": (
+            np.ones((999, 2), dtype=np.float32),
+            np.ones((2,), dtype=np.float32),
+            np.ones((64, 2), dtype=np.float32),
+        )
+    }
+    with pytest.raises(ValueError, match="Hidden-size mismatch"):
+        run_logit_lens_and_prompt_readout(
+            final_svd=bad_svd,
+            hf_model_path=str(tiny_model_dir),
+            val_file=val_file,
+            run_name="svd_readout_run",
+            ws=ws,
+            max_prompts=2,
+        )
+
+    # 4c. Over-length prompts fail loudly instead of right-truncating away the assistant turn
+    good_svd = {
+        "base_model.model.model.layers.0.mlp.down_proj": (
+            np.ones((32, 2), dtype=np.float32),
+            np.ones((2,), dtype=np.float32),
+            np.ones((64, 2), dtype=np.float32),
+        )
+    }
+    with pytest.raises(ValueError, match="over the readout limit of 3"):
+        run_logit_lens_and_prompt_readout(
+            final_svd=good_svd,
+            hf_model_path=str(tiny_model_dir),
+            val_file=val_file,
+            run_name="svd_readout_run",
+            ws=ws,
+            max_prompts=2,
+            max_prompt_tokens=3,
+        )
+
+    # 5. Materialize surgical mute_track1_mid BF16 adapter & reload into real PeftModel
+    mod_dir = Path("runs/mod_mute_mid")
+    build_modified_lora_adapter(
+        paths.final_ckpt_dir,
+        mod_dir,
+        variant=SvdBridgeVariant.MUTE_TRACK1_MID,
+        mid_band=(1, 1),
+    )
+    base_model = transformers.AutoModelForCausalLM.from_pretrained(tiny_model_dir)
+    peft_model = peft.PeftModel.from_pretrained(base_model, mod_dir)
+    peft_model.eval()
+    tokenizer = transformers.AutoTokenizer.from_pretrained(tiny_model_dir)
+    enc = tokenizer(val_rows[0].prompt_text, return_tensors="pt")
+    with torch.no_grad():
+        out = peft_model(**enc)
+    assert out.logits.shape[:2] == enc["input_ids"].shape
+    assert torch.isfinite(out.logits).all()

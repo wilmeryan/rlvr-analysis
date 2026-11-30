@@ -28,6 +28,7 @@ from rlvr_analysis.constants import (
     ADAPTER_CONFIG_FILENAME,
     ADAPTER_WEIGHTS_FILENAME,
     ARTIFACTS_DIRNAME,
+    AUTOPSY_SVD_DIRNAME,
     DEFAULT_LOG_LEVEL,
     DEFAULT_WANDB_PROJECT,
     DONE_FILENAME,
@@ -36,11 +37,14 @@ from rlvr_analysis.constants import (
     HF_DATASET_REPO_TYPE,
     HF_SYNC_IGNORE_PATTERNS,
     INIT_META_FILENAME,
+    LOGIT_LENS_TRACKS_FILENAME,
     MANUAL_CHECK_FILENAME,
     MASKED_SECRET,
     PROCESSED_DATA_DIR,
     RUNS_DIRNAME,
     SUMMARY_FILENAME,
+    SVD_BRIDGE_DIRNAME,
+    SVD_TRAJECTORY_FILENAME,
     TEXT_ENCODING,
     TRAIN_LOG_FILENAME,
     TRAINED_FILENAME,
@@ -217,6 +221,22 @@ class RunPaths(_PathLayout):
     def done_file(self) -> Path:
         return self.root / DONE_FILENAME
 
+    @property
+    def autopsy_svd_dir(self) -> Path:
+        return self.root / AUTOPSY_SVD_DIRNAME
+
+    @property
+    def svd_trajectory_file(self) -> Path:
+        return self.autopsy_svd_dir / SVD_TRAJECTORY_FILENAME
+
+    @property
+    def svd_summary_file(self) -> Path:
+        return self.autopsy_svd_dir / SUMMARY_FILENAME
+
+    @property
+    def logit_lens_tracks_file(self) -> Path:
+        return self.autopsy_svd_dir / LOGIT_LENS_TRACKS_FILENAME
+
 
 class WorkspacePaths(_PathLayout):
     """Top-level workspace directories (`runs/`, `artifacts/`, `data/processed/`)."""
@@ -254,6 +274,10 @@ class WorkspacePaths(_PathLayout):
     def eval_run_dirs(self, *, task: TaskName | str, n_samples: int) -> list[Path]:
         """All existing eval dumps for `task` at `n_samples` (any tag), sorted by name."""
         return sorted(self.evals_dir.glob(f"{task}_*_n{n_samples}"))
+
+    def svd_bridge_dir(self, *, task: TaskName | str, tag: str) -> Path:
+        """Output directory for one SVD bridge gate evaluation (`runs/evals/svd_bridge_*`)."""
+        return self.evals_dir / f"{SVD_BRIDGE_DIRNAME}_{task}_{tag}"
 
     @property
     def autopsy_dir(self) -> Path:
