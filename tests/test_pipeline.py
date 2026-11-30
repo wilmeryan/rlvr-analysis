@@ -1732,3 +1732,631 @@ def test_step0_audit_fails_loudly_when_kk_dataset_unavailable(
     ws = WorkspacePaths(processed_data_dir=tmp_path / "empty_processed")
     with pytest.raises(RuntimeError, match="refusing to silently fall back"):
         _load_eval_questions(TaskName.KK, ws)
+
+
+# ---------------------------------------------------------------------------
+# 9. White-Box SVD Trajectory Tracker, Adapter Surgery & Bridge Gate
+# ---------------------------------------------------------------------------
+def test_compute_lora_qr_svd_matches_dense_svd_without_materializing_ba() -> None:
+    import importlib.util
+
+    import numpy as np
+
+    from rlvr_analysis.autopsy.svd_tracks import compute_lora_qr_svd, orient_singular_pair
+
+    rng = np.random.default_rng(2026)
+    for rank in (1, 32):
+        d_out, d_in = 64, 48
+        alpha = 32.0
+        scale = alpha / rank
+        b_mat = rng.standard_normal((d_out, rank)).astype(np.float32)
+        a_mat = rng.standard_normal((rank, d_in)).astype(np.float32)
+
+        u, s, v = compute_lora_qr_svd(b_mat, a_mat, scale)
+        assert u.shape == (d_out, rank)
+        assert s.shape == (rank,)
+        assert v.shape == (d_in, rank)
+
+        dense = scale * (b_mat @ a_mat)
+        u_ref, s_ref, vh_ref = np.linalg.svd(dense, full_matrices=False)
+        s_ref = s_ref[:rank]
+        rel_s_err = float(np.linalg.norm(s - s_ref) / max(float(np.linalg.norm(s_ref)), 1e-12))
+        assert rel_s_err < 1e-5
+
+        outer_qr = float(s[0]) * np.outer(u[:, 0], v[:, 0])
+        outer_ref = float(s_ref[0]) * np.outer(u_ref[:, 0], vh_ref[0, :])
+        rel_outer_err = float(
+            np.linalg.norm(outer_qr - outer_ref) / max(float(np.linalg.norm(outer_ref)), 1e-12)
+        )
+        assert rel_outer_err < 1e-5
+
+        # Batched 3D path matches single-matrix results
+        b_batch = np.stack([b_mat, -b_mat], axis=0)
+        a_batch = np.stack([a_mat, a_mat], axis=0)
+        ub, sb, vb = compute_lora_qr_svd(b_batch, a_batch, scale)
+        assert np.allclose(sb[0], s, rtol=1e-5, atol=1e-5)
+        assert np.allclose(sb[1], s, rtol=1e-5, atol=1e-5)
+        assert abs(float(np.dot(ub[0, :, 0], ub[1, :, 0]))) > 1.0 - 1e-5
+        assert abs(float(np.dot(vb[0, :, 0], vb[1, :, 0]))) > 1.0 - 1e-5
+
+        # Deterministic sign orientation resolves ±1 ambiguity
+        u_pos, v_pos = orient_singular_pair(u[:, 0], v[:, 0], reference_u=u_ref[:, 0])
+        u_neg, v_neg = orient_singular_pair(-u[:, 0], -v[:, 0], reference_u=u_ref[:, 0])
+        assert np.allclose(u_pos, u_neg, atol=1e-5)
+        assert np.allclose(v_pos, v_neg, atol=1e-5)
+
+        if importlib.util.find_spec("torch") is not None:
+            import torch
+
+            bt = torch.from_numpy(b_mat)
+            at = torch.from_numpy(a_mat)
+            ut, st, vt = compute_lora_qr_svd(bt, at, scale)
+            u_tref, s_tref, vh_tref = torch.linalg.svd(scale * (bt @ at), full_matrices=False)
+            assert (torch.linalg.norm(st - s_tref[:rank]) / torch.linalg.norm(s_tref[:rank])) < 1e-5
+            t_outer_qr = st[0] * torch.outer(ut[:, 0], vt[:, 0])
+            t_outer_ref = s_tref[0] * torch.outer(u_tref[:, 0], vh_tref[0, :])
+            assert (
+                torch.linalg.norm(t_outer_qr - t_outer_ref) / torch.linalg.norm(t_outer_ref)
+            ) < 1e-5
+
+
+def test_svd_trajectory_sign_invariance_a0_escape_and_compare_run(tmp_path: Path) -> None:
+    import numpy as np
+    import pandas as pd
+
+    from rlvr_analysis.autopsy.svd_tracks import (
+        analyze_svd_trajectory,
+        compute_a0_subspace_energy_frac,
+        compute_lora_qr_svd,
+        layer_band_bounds,
+    )
+    from rlvr_analysis.constants import LayerBand
+    from rlvr_analysis.train.telemetry import save_safetensors_numpy
+
+    # Verify exact 36-layer Qwen3-8B band bounds and proportional scaling
+    assert layer_band_bounds(36) == {
+        LayerBand.EARLY: (0, 9),
+        LayerBand.MID: (10, 26),
+        LayerBand.LATE: (27, 35),
+    }
+    assert layer_band_bounds(6) == {
+        LayerBand.EARLY: (0, 1),
+        LayerBand.MID: (2, 3),
+        LayerBand.LATE: (4, 5),
+    }
+
+    rng = np.random.default_rng(1337)
+    rank, d_out, d_in = 4, 24, 32
+    scale = 32.0 / rank
+
+    # Construct orthogonal input bases Q0 (for A_0) and Q_orth (orthogonal to span(A_0))
+    q_full, _ = np.linalg.qr(rng.standard_normal((d_in, 2 * rank)).astype(np.float32))
+    q0 = q_full[:, :rank]
+    q_orth = q_full[:, rank : 2 * rank]
+    a0 = q0.T.copy()  # [r, d_in]
+    a_orth = q_orth.T.copy()  # [r, d_in], strictly orthogonal to span(A_0)
+    b0 = np.zeros((d_out, rank), dtype=np.float32)
+    b1 = rng.standard_normal((d_out, rank)).astype(np.float32)
+
+    # Direct unit test of a0_subspace_energy_frac
+    _u1, s1, v1 = compute_lora_qr_svd(b1, a0, scale)
+    assert abs(compute_a0_subspace_energy_frac(s1, v1, q0) - 1.0) < 1e-5
+    _u2, s2, v2 = compute_lora_qr_svd(b1, a_orth, scale)
+    assert compute_a0_subspace_energy_frac(s2, v2, q0) < 1e-5
+
+    def _write_peft(dst: Path, tensors: dict[str, np.ndarray], *, dtype: str = "F32") -> None:
+        dst.mkdir(parents=True, exist_ok=True)
+        (dst / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": 32, "target_modules": ["o_proj", "down_proj"]})
+        )
+        save_safetensors_numpy(tensors, dst / "adapter_model.safetensors", dtype=dtype)
+
+    run_a = tmp_path / "runs" / "post1_kk_r32_s1"
+    ckpt_a = run_a / "checkpoints"
+    prefixes = [
+        "base_model.model.model.layers.0.self_attn.o_proj",
+        "base_model.model.model.layers.2.mlp.down_proj",
+        "base_model.model.model.layers.5.mlp.down_proj",
+    ]
+    _write_peft(
+        ckpt_a / "step_0",
+        {
+            **{f"{p}.lora_A.weight": a0 for p in prefixes},
+            **{f"{p}.lora_B.weight": b0 for p in prefixes},
+        },
+    )
+    # Step 10 (flat PEFT layout): A_10 = A_0 (pure A_0 subspace), flipped sign (-b1, -a0)
+    _write_peft(
+        ckpt_a / "step_10",
+        {
+            **{f"{p}.lora_A.weight": -a0 for p in prefixes},
+            **{f"{p}.lora_B.weight": -b1 for p in prefixes},
+        },
+    )
+    # Step 20 (nested verl actor/lora_adapter layout): exact same ΔW as step 10 on layer 0,
+    # orthogonal A_t on layer 2 & 5 to exercise A_0 escape
+    _write_peft(
+        ckpt_a / "step_20" / "actor" / "lora_adapter",
+        {
+            f"{prefixes[0]}.lora_A.weight": a0,
+            f"{prefixes[0]}.lora_B.weight": b1,
+            f"{prefixes[1]}.lora_A.weight": a_orth,
+            f"{prefixes[1]}.lora_B.weight": b1,
+            f"{prefixes[2]}.lora_A.weight": a_orth,
+            f"{prefixes[2]}.lora_B.weight": b1,
+        },
+    )
+
+    # Compare run (simulating SFT replay with checkpoints/final/)
+    run_sft = tmp_path / "runs" / "post1_kk_sft_last_r32"
+    _write_peft(
+        run_sft / "checkpoints" / "final",
+        {
+            f"{prefixes[0]}.lora_A.weight": a0,
+            f"{prefixes[0]}.lora_B.weight": -b1,
+            f"{prefixes[1]}.lora_A.weight": a0,
+            f"{prefixes[1]}.lora_B.weight": b1,
+            f"{prefixes[2]}.lora_A.weight": a_orth,
+            f"{prefixes[2]}.lora_B.weight": b1,
+        },
+    )
+
+    rows, summary = analyze_svd_trajectory(run_a, compare_run_dir=run_sft)
+    assert summary["steps"] == [10, 20]
+    assert summary["has_step0_a0"] is True
+    assert (run_a / "autopsy_svd" / "svd_trajectory.parquet").exists()
+    assert (run_a / "autopsy_svd" / "summary.json").exists()
+    assert (run_a / "autopsy_svd" / "logit_lens_tracks.md").exists()
+    assert (run_a / "autopsy_svd" / f"compare_{run_sft.name}.parquet").exists()
+
+    # Sign-flip invariance on layer 0: (-b1, -a0) at step 10 vs (b1, a0) at step 20 -> cos == 1.0
+    row_l0_s10 = next(r for r in rows if r.step == 10 and r.layer == 0)
+    assert row_l0_s10.abs_cos_u_to_final["1"] >= 1.0 - 1e-5
+    assert row_l0_s10.abs_cos_v_to_final["1"] >= 1.0 - 1e-5
+    assert row_l0_s10.subspace_overlap_u_to_final["1"] >= 1.0 - 1e-5
+    assert row_l0_s10.a0_subspace_energy_frac is not None
+    assert abs(row_l0_s10.a0_subspace_energy_frac - 1.0) < 1e-5
+
+    # Orthogonal A_t on layer 2 at step 20 -> escaped A_0 subspace (< 0.2)
+    row_l2_s20 = next(r for r in rows if r.step == 20 and r.layer == 2)
+    assert row_l2_s20.a0_subspace_energy_frac is not None
+    assert row_l2_s20.a0_subspace_energy_frac < 0.2
+
+    # Parquet round-trip succeeds cleanly
+    loaded_df = pd.read_parquet(run_a / "autopsy_svd" / "svd_trajectory.parquet")
+    assert len(loaded_df) == len(rows) == 6
+    assert summary["compare"]["overall"]["abs_cos_u1"] >= 0.99
+
+
+def test_build_modified_lora_adapter_and_bridge_eval_and_figure(tmp_path: Path) -> None:
+    import numpy as np
+    from typer.testing import CliRunner
+
+    from rlvr_analysis.autopsy.svd_tracks import analyze_svd_trajectory, compute_lora_qr_svd
+    from rlvr_analysis.cli import app
+    from rlvr_analysis.config import WorkspacePaths
+    from rlvr_analysis.constants import FailureMode, SafetensorsDtype, SvdBridgeVariant
+    from rlvr_analysis.eval.eval_svd_bridge import (
+        build_modified_lora_adapter,
+        evaluate_bridge_results,
+    )
+    from rlvr_analysis.plots.svd_figures import render_svd_bridge_figure
+    from rlvr_analysis.schemas import (
+        ChatMessage,
+        DatasetRow,
+        EvalRolloutRecord,
+        KKExtraInfo,
+        RewardModelSpec,
+    )
+    from rlvr_analysis.train.telemetry import load_safetensors_as_fp32, save_safetensors_numpy
+
+    rng = np.random.default_rng(42)
+    rank, alpha = 32, 32.0
+    scale = alpha / rank
+    d_out, d_in = 48, 48
+
+    # Build a synthetic 6-layer r=32 adapter (early: L0-1, mid: L2-3, late: L4-5)
+    src_f32 = tmp_path / "src_f32"
+    src_bf16 = tmp_path / "src_bf16"
+    src_tensors: dict[str, np.ndarray] = {}
+    for layer in range(6):
+        p = f"base_model.model.model.layers.{layer}.mlp.down_proj"
+        src_tensors[f"{p}.lora_A.weight"] = rng.standard_normal((rank, d_in)).astype(np.float32)
+        src_tensors[f"{p}.lora_B.weight"] = rng.standard_normal((d_out, rank)).astype(np.float32)
+
+    for dst, dt in ((src_f32, SafetensorsDtype.F32), (src_bf16, SafetensorsDtype.BF16)):
+        dst.mkdir(parents=True, exist_ok=True)
+        (dst / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": int(alpha), "target_modules": ["down_proj"]})
+        )
+        save_safetensors_numpy(src_tensors, dst / "adapter_model.safetensors", dtype=dt)
+
+    # 1. Exact FP32 verification of mute_track1_mid
+    mod_f32 = tmp_path / "mod_mute_mid_f32"
+    meta_f32 = build_modified_lora_adapter(
+        src_f32,
+        mod_f32,
+        variant=SvdBridgeVariant.MUTE_TRACK1_MID,
+        mid_band=(2, 3),
+        track1_scale=0.0,
+        output_dtype=SafetensorsDtype.F32,
+    )
+    assert meta_f32["modified_modules"] == 2
+    assert meta_f32["untouched_modules"] == 4
+    out_f32 = load_safetensors_as_fp32(mod_f32 / "adapter_model.safetensors")
+
+    for layer in range(6):
+        p = f"base_model.model.model.layers.{layer}.mlp.down_proj"
+        a_src, b_src = src_tensors[f"{p}.lora_A.weight"], src_tensors[f"{p}.lora_B.weight"]
+        a_mod, b_mod = out_f32[f"{p}.lora_A.weight"], out_f32[f"{p}.lora_B.weight"]
+        assert a_mod.shape == (rank, d_in)
+        assert b_mod.shape == (d_out, rank)
+        if layer in (0, 1, 4, 5):
+            # Early & late layers must be bit-identical to source B and A (and B @ A)
+            assert np.array_equal(a_mod, a_src)
+            assert np.array_equal(b_mod, b_src)
+            assert np.array_equal(b_mod @ a_mod, b_src @ a_src)
+        else:
+            # Middle layers satisfy ||(B_mod @ A_mod) - (B @ A - (r/alpha) * sigma_1 u_1 v_1^T)||_F < 1e-4
+            u, s, v = compute_lora_qr_svd(b_src, a_src, scale)
+            expected_ba = (b_src @ a_src) - (rank / alpha) * float(s[0]) * np.outer(
+                u[:, 0], v[:, 0]
+            )
+            err = float(np.linalg.norm((b_mod @ a_mod) - expected_ba))
+            assert err < 1e-4
+
+    # 2. Default BF16 output writes valid BF16 safetensors preserving exact r=32, lora_alpha=32
+    mod_bf16 = tmp_path / "mod_mute_mid_bf16"
+    build_modified_lora_adapter(
+        src_bf16,
+        mod_bf16,
+        variant=SvdBridgeVariant.MUTE_TRACK1_MID,
+        mid_band=(2, 3),
+    )
+    with (mod_bf16 / "adapter_model.safetensors").open("rb") as fh:
+        hlen = int.from_bytes(fh.read(8), "little")
+        hdr = json.loads(fh.read(hlen))
+    assert {m["dtype"] for k, m in hdr.items() if k != "__metadata__"} == {"BF16"}
+    src_bf16_loaded = load_safetensors_as_fp32(src_bf16 / "adapter_model.safetensors")
+    mod_bf16_loaded = load_safetensors_as_fp32(mod_bf16 / "adapter_model.safetensors")
+    # Early/late layers remain bit-identical across BF16 round-trip
+    for layer in (0, 1, 4, 5):
+        p = f"base_model.model.model.layers.{layer}.mlp.down_proj"
+        assert np.array_equal(
+            mod_bf16_loaded[f"{p}.lora_A.weight"], src_bf16_loaded[f"{p}.lora_A.weight"]
+        )
+        assert np.array_equal(
+            mod_bf16_loaded[f"{p}.lora_B.weight"], src_bf16_loaded[f"{p}.lora_B.weight"]
+        )
+
+    # Verify chord_0p4 scaling
+    mod_chord = tmp_path / "mod_chord"
+    build_modified_lora_adapter(
+        src_f32, mod_chord, variant=SvdBridgeVariant.CHORD_0P4, output_dtype=SafetensorsDtype.F32
+    )
+    chord_t = load_safetensors_as_fp32(mod_chord / "adapter_model.safetensors")
+    p0 = "base_model.model.model.layers.0.mlp.down_proj"
+    assert np.allclose(
+        chord_t[f"{p0}.lora_B.weight"] @ chord_t[f"{p0}.lora_A.weight"],
+        0.4 * (src_tensors[f"{p0}.lora_B.weight"] @ src_tensors[f"{p0}.lora_A.weight"]),
+        atol=1e-5,
+    )
+
+    # 3. Bridge evaluation stratification, unlocked traps, oracle upper bound & unlocked_examples.md
+    ds_rows = [
+        DatasetRow(
+            data_source="kk",
+            prompt=[ChatMessage(role="user", content=f"Puzzle {i}")],
+            prompt_text=f"Puzzle {i}",
+            ability="logic",
+            reward_model=RewardModelSpec(ground_truth='{"Alice": "knight"}'),
+            extra_info=KKExtraInfo(
+                prompt_id=f"p{i}",
+                split="val",
+                difficulty="n=5",
+                n_people=5,
+                signature=f"sig{i}",
+                question=f"Puzzle {i}",
+            ),
+        )
+        for i in range(4)
+    ]
+
+    def _make_records(correct_counts: dict[str, int]) -> list[EvalRolloutRecord]:
+        out: list[EvalRolloutRecord] = []
+        for pid, c in correct_counts.items():
+            for s_idx in range(8):
+                ok = s_idx < c
+                out.append(
+                    EvalRolloutRecord(
+                        prompt_id=pid,
+                        difficulty="n=5",
+                        sample_idx=s_idx,
+                        completion=f"{'Correct' if ok else 'Loop'} answer for {pid} #{s_idx}",
+                        reward=1.0 if ok else 0.0,
+                        parse_ok=ok,
+                        completion_len=100 if ok else 2048,
+                        stop_reason="stop" if ok else "length",
+                        failure_mode=FailureMode.CORRECT if ok else FailureMode.DOOM_LOOP,
+                    )
+                )
+        return out
+
+    # p0: routine_solved (6/8), p1: frontier (2/8), p2 & p3: trap_0of8 (0/8); mute_mid unlocks p2 (2/8)
+    rollouts_by_var = {
+        SvdBridgeVariant.FULL.value: _make_records({"p0": 6, "p1": 2, "p2": 0, "p3": 0}),
+        SvdBridgeVariant.CHORD_0P4.value: _make_records({"p0": 4, "p1": 1, "p2": 0, "p3": 0}),
+        SvdBridgeVariant.MUTE_TRACK1_ALL.value: _make_records({"p0": 2, "p1": 1, "p2": 1, "p3": 0}),
+        SvdBridgeVariant.MUTE_TRACK1_MID.value: _make_records({"p0": 5, "p1": 2, "p2": 2, "p3": 0}),
+    }
+    bridge_summary, unlocked_md = evaluate_bridge_results(
+        ds_rows,
+        rollouts_by_var,
+        task="kk",
+        val_file="kk_val_200.parquet",
+        adapter=str(src_bf16),
+        mid_band=(2, 3),
+        track1_scale=0.0,
+        chord_scale=0.4,
+        n_samples=8,
+    )
+    assert bridge_summary.stratum_counts == {"routine_solved": 1, "frontier": 1, "trap_0of8": 2}
+    assert bridge_summary.unlocked_count == 1
+    assert bridge_summary.unlocked_frac == 0.5
+    # Oracle picks full on p0 (6/8) and mute_mid on p2 (2/8) -> beats both individual adapters!
+    assert (
+        bridge_summary.oracle_routed_pass_at_1 > bridge_summary.variants["full"].overall.pass_at_1
+    )
+    assert bridge_summary.oracle_routed_pass_at_8 == 0.75
+    assert "## `p2`" in unlocked_md
+    assert "## `p3`" not in unlocked_md
+
+    # 4. Render fig5_svd_tracks_bridge.{svg,png} end-to-end on CPU
+    ws = WorkspacePaths(runs_root=tmp_path / "runs")
+    run_dir = ws.run("post1_kk_r32_s1").root
+    for step, mult in ((10, 0.5), (20, 1.0)):
+        step_dir = run_dir / "checkpoints" / f"step_{step}"
+        step_dir.mkdir(parents=True, exist_ok=True)
+        (step_dir / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": int(alpha), "target_modules": ["down_proj"]})
+        )
+        save_safetensors_numpy(
+            {k: (v * mult if ".lora_B." in k else v) for k, v in src_tensors.items()},
+            step_dir / "adapter_model.safetensors",
+            dtype=SafetensorsDtype.F32,
+        )
+    (run_dir / "metrics.jsonl").write_text(
+        json.dumps({"step": 10, "zero_var_group_frac": 0.3})
+        + "\n"
+        + json.dumps({"step": 20, "zero_var_group_frac": 0.75})
+        + "\n"
+    )
+    analyze_svd_trajectory(run_dir)
+    bridge_sum_path = tmp_path / "bridge_summary.json"
+    bridge_sum_path.write_text(json.dumps(bridge_summary.to_row()))
+    svg_path, png_path = render_svd_bridge_figure(
+        run_dir,
+        bridge_summary_path=bridge_sum_path,
+        out_dir=tmp_path / "figs",
+        ws=ws,
+    )
+    assert svg_path.exists()
+    assert svg_path.stat().st_size > 1000
+    assert png_path.exists()
+    assert png_path.stat().st_size > 1000
+
+    # 5. CLI registration & Hydra entrypoint round-trip (`rlvr svd-tracks` + `rlvr svd-plots`)
+    import subprocess
+    import sys
+
+    res_help = CliRunner().invoke(app, ["--help"])
+    assert res_help.exit_code == 0
+    for cmd in ("svd-tracks", "eval-svd-bridge", "svd-plots"):
+        assert cmd in res_help.stdout
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rlvr_analysis.cli",
+            "svd-tracks",
+            "--run",
+            "post1_kk_r32_s1",
+            "-o",
+            f"runs_root={tmp_path / 'runs'}",
+        ],
+        check=True,
+    )
+    cli_figs = tmp_path / "cli_figs"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rlvr_analysis.cli",
+            "svd-plots",
+            "--run",
+            "post1_kk_r32_s1",
+            "--bridge-summary",
+            str(bridge_sum_path),
+            "--out-dir",
+            str(cli_figs),
+            "-o",
+            f"runs_root={tmp_path / 'runs'}",
+        ],
+        check=True,
+    )
+    assert (cli_figs / "fig5_svd_tracks_bridge.svg").exists()
+    assert (cli_figs / "fig5_svd_tracks_bridge.png").exists()
+
+
+def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    import numpy as np
+
+    from rlvr_analysis.constants import SafetensorsDtype, SvdBridgeVariant
+    from rlvr_analysis.eval import eval_svd_bridge
+    from rlvr_analysis.io_utils import read_json, read_jsonl
+    from rlvr_analysis.schemas import load_dataset_rows
+    from rlvr_analysis.train.telemetry import save_safetensors_numpy
+
+    # 1. Build a real 3-puzzle K&K val parquet
+    val_df, _ = build_kk_split(
+        counts_by_n={3: 3}, seed=77, template="qwen_math", use_one_shot_n2=False, split="val"
+    )
+    val_path = tmp_path / "kk_val_tiny.parquet"
+    val_df.to_parquet(val_path, index=False)
+    ds_rows = load_dataset_rows(val_path)
+
+    # 2. Build a synthetic 6-layer r=32 BF16 checkpoint
+    rng = np.random.default_rng(99)
+    rank, alpha = 32, 32
+    ckpt_dir = tmp_path / "runs" / "post1_kk_r32_s1" / "checkpoints" / "step_500"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "adapter_config.json").write_text(
+        json.dumps({"r": rank, "lora_alpha": alpha, "target_modules": ["down_proj"]})
+    )
+    tensors = {}
+    for layer in range(6):
+        p = f"base_model.model.model.layers.{layer}.mlp.down_proj"
+        tensors[f"{p}.lora_A.weight"] = rng.standard_normal((rank, 40)).astype(np.float32)
+        tensors[f"{p}.lora_B.weight"] = rng.standard_normal((40, rank)).astype(np.float32)
+    save_safetensors_numpy(
+        tensors, ckpt_dir / "adapter_model.safetensors", dtype=SafetensorsDtype.BF16
+    )
+
+    # 3. Mock vLLM (LLM, SamplingParams, LoRARequest) to verify single-load multi-LoRA execution
+    llm_init_calls: list[dict[str, object]] = []
+    seen_loras: list[tuple[str, int, str]] = []
+
+    def _gold_answer_text(gt_json: str) -> str:
+        sol: dict[str, str] = json.loads(gt_json)
+        return "Final Answer: " + " ".join(f"{name} is a {role}." for name, role in sol.items())
+
+    gold_texts = [_gold_answer_text(r.reward_model.ground_truth) for r in ds_rows]
+    loop_text = ("Wait let me check if everyone is a knight or knave again. " * 14).strip()
+
+    # Exact correct counts per (variant, prompt_idx) out of 8 samples:
+    # prompt 0 -> routine_solved (full 6/8); prompt 1 -> frontier (full 2/8);
+    # prompt 2 -> trap_0of8 (full 0/8, unlocked by mute_track1_mid 3/8!)
+    hit_schedule: dict[str, list[int]] = {
+        SvdBridgeVariant.FULL.value: [6, 2, 0],
+        SvdBridgeVariant.CHORD_0P4.value: [4, 1, 0],
+        SvdBridgeVariant.MUTE_TRACK1_ALL.value: [2, 1, 1],
+        SvdBridgeVariant.MUTE_TRACK1_MID.value: [5, 2, 3],
+    }
+
+    class _FakeSamplingParams:
+        def __init__(self, n: int = 1, **kwargs: object) -> None:
+            self.kwargs = kwargs
+            self.n = int(n)
+
+    class _FakeLoRARequest:
+        def __init__(self, lora_name: str, lora_int_id: int, lora_path: str) -> None:
+            self.lora_name = lora_name
+            self.lora_int_id = lora_int_id
+            self.lora_path = lora_path
+
+    class _FakeCand:
+        def __init__(self, text: str, finish_reason: str, tok_len: int) -> None:
+            self.text = text
+            self.finish_reason = finish_reason
+            self.token_ids = list(range(tok_len))
+
+    class _FakeOut:
+        def __init__(self, outputs: list[_FakeCand]) -> None:
+            self.outputs = outputs
+
+    class _FakeLLM:
+        def __init__(self, **kwargs: object) -> None:
+            llm_init_calls.append(kwargs)
+
+        def generate(
+            self,
+            prompts: list[str],
+            sp: _FakeSamplingParams,
+            lora_request: _FakeLoRARequest | None = None,
+        ) -> list[_FakeOut]:
+            assert lora_request is not None
+            seen_loras.append(
+                (lora_request.lora_name, lora_request.lora_int_id, lora_request.lora_path)
+            )
+            # Verify materialized PEFT adapter on disk is complete and BF16
+            ad_dir = Path(lora_request.lora_path)
+            assert (ad_dir / "adapter_config.json").exists()
+            sf_path = ad_dir / "adapter_model.safetensors"
+            assert sf_path.exists()
+            with sf_path.open("rb") as fh:
+                hlen = int.from_bytes(fh.read(8), "little")
+                hdr = json.loads(fh.read(hlen))
+            assert {m["dtype"] for k, m in hdr.items() if k != "__metadata__"} == {"BF16"}
+
+            hits = hit_schedule[lora_request.lora_name]
+            outs: list[_FakeOut] = []
+            for p_idx in range(len(prompts)):
+                cands: list[_FakeCand] = []
+                for s_idx in range(sp.n):
+                    if s_idx < hits[p_idx]:
+                        cands.append(_FakeCand(gold_texts[p_idx], "stop", 42))
+                    else:
+                        cands.append(_FakeCand(loop_text, "length", 2048))
+                outs.append(_FakeOut(cands))
+            return outs
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.__dict__.update({"LLM": _FakeLLM, "SamplingParams": _FakeSamplingParams})
+    fake_vllm_lora = types.ModuleType("vllm.lora")
+    fake_vllm_req = types.ModuleType("vllm.lora.request")
+    fake_vllm_req.__dict__["LoRARequest"] = _FakeLoRARequest
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.lora", fake_vllm_lora)
+    monkeypatch.setitem(sys.modules, "vllm.lora.request", fake_vllm_req)
+
+    # 4. Run real Hydra entrypoint eval_svd_bridge.main
+    with initialize_config_dir(version_base=None, config_dir=CONFIG_DIR):
+        cfg = compose(
+            config_name="config",
+            overrides=[
+                "task=kk",
+                f"runs_root={tmp_path / 'runs'}",
+                f"+bridge.adapter_path={ckpt_dir}",
+                f"+bridge.val_file={val_path}",
+                "+bridge.n_samples=8",
+                "+bridge.mid_start=2",
+                "+bridge.mid_end=3",
+                "+bridge.track1_scale=0.0",
+                "+bridge.chord_scale=0.4",
+            ],
+        )
+
+    eval_svd_bridge.main.__wrapped__(cfg)
+
+    # Single vLLM load with multi-LoRA enabled for all 4 variants
+    assert len(llm_init_calls) == 1
+    assert llm_init_calls[0]["enable_lora"] is True
+    assert llm_init_calls[0]["max_loras"] == 4
+    assert llm_init_calls[0]["max_lora_rank"] == 32
+    assert [name for name, _, _ in seen_loras] == [
+        "full",
+        "chord_0p4",
+        "mute_track1_all",
+        "mute_track1_mid",
+    ]
+
+    out_dir = tmp_path / "runs" / "evals" / "svd_bridge_kk_post1_kk_r32_s1_step_500"
+    summary = read_json(out_dir / "summary.json")
+    assert summary["mid_band"] == [2, 3]
+    assert summary["stratum_counts"] == {"routine_solved": 1, "frontier": 1, "trap_0of8": 1}
+    assert summary["unlocked_count"] == 1
+    assert summary["unlocked_frac"] == 1.0
+    assert summary["oracle_routed_pass@8"] == 1.0
+    assert summary["variants"]["full"]["by_stratum"]["trap_0of8"]["failure_modes"]["doom_loop"] == 8
+
+    for var in ("full", "chord_0p4", "mute_track1_all", "mute_track1_mid"):
+        assert len(read_jsonl(out_dir / f"rollouts_{var}.jsonl")) == 24
+    unlocked_md = (out_dir / "unlocked_examples.md").read_text(encoding="utf-8")
+    assert ds_rows[2].extra_info.prompt_id in unlocked_md
+    assert ds_rows[0].extra_info.prompt_id not in unlocked_md

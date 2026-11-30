@@ -25,7 +25,7 @@ CMD ?=
 
 .PHONY: help sync setup test test-gpu test-train-cpu lint typecheck format nb-clean smoke-test data init-lora \
         step0-audit train killswitch lr-sweep matrix sft-replay eval autopsy plots \
-        sync-up sync-down tmux-cmd
+        svd-tracks svd-bridge svd-plots sync-up sync-down tmux-cmd
 
 help:
 	@$(RLVR) --help
@@ -98,6 +98,15 @@ autopsy:
 
 plots:
 	$(RLVR) plots $(OVERRIDES)
+
+svd-tracks:
+	$(RLVR) svd-tracks --run $(RUN) $(OVERRIDES)
+
+svd-bridge:
+	$(RLVR) eval-svd-bridge --task $(TASK) --adapter $(CKPT) $(OVERRIDES)
+
+svd-plots:
+	$(RLVR) svd-plots --run $(RUN) $(OVERRIDES)
 
 sync-up:
 	$(RLVR) sync --mode push

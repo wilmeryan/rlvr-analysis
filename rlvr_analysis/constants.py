@@ -72,6 +72,31 @@ class LoraMaskKind(StrEnumBase):
     KEEP_LAYERS = "keep_layers"
 
 
+class LayerBand(StrEnumBase):
+    """Depth bands for layerwise SVD analysis (`early: L0–9`, `mid: L10–26`, `late: L27–35`)."""
+
+    EARLY = "early"
+    MID = "mid"
+    LATE = "late"
+
+
+class SvdBridgeVariant(StrEnumBase):
+    """Static LoRA surgery variants evaluated by `eval_svd_bridge`."""
+
+    FULL = "full"
+    CHORD_0P4 = "chord_0p4"
+    MUTE_TRACK1_ALL = "mute_track1_all"
+    MUTE_TRACK1_MID = "mute_track1_mid"
+
+
+class BridgeStratum(StrEnumBase):
+    """Prompt stratification by `full` checkpoint empirical pass rate."""
+
+    ROUTINE_SOLVED = "routine_solved"
+    FRONTIER = "frontier"
+    TRAP_0OF8 = "trap_0of8"
+
+
 class SyncMode(StrEnumBase):
     PUSH = "push"
     PULL = "pull"
@@ -183,8 +208,11 @@ class PipelineModule(StrEnumBase):
     BUILD_KK = "rlvr_analysis.data.build_kk"
     STEP0_AUDIT = "rlvr_analysis.eval.step0_audit"
     EVAL_CHECKPOINT = "rlvr_analysis.eval.eval_checkpoint"
+    EVAL_SVD_BRIDGE = "rlvr_analysis.eval.eval_svd_bridge"
     AUTOPSY = "rlvr_analysis.autopsy.rollout_diff"
+    SVD_TRACKS = "rlvr_analysis.autopsy.svd_tracks"
     PLOTS = "rlvr_analysis.plots.post1_figures"
+    SVD_PLOTS = "rlvr_analysis.plots.svd_figures"
 
 
 class EnvVar(StrEnumBase):
@@ -351,8 +379,25 @@ PASS_K_GRID: Final[tuple[int, ...]] = (1, 2, 4, 8, 16, 32, 64)
 FORBIDDEN_LORA_TARGETS: Final[frozenset[str]] = frozenset({"lm_head", "embed_tokens"})
 ATTN_LORA_MODULES: Final[frozenset[str]] = frozenset({"q_proj", "k_proj", "v_proj", "o_proj"})
 MLP_LORA_MODULES: Final[frozenset[str]] = frozenset({"gate_proj", "up_proj", "down_proj"})
+RESIDUAL_WRITING_MODULES: Final[frozenset[str]] = frozenset({"o_proj", "down_proj"})
 PEFT_DEFAULT_ADAPTER: Final[str] = "default"
 EVAL_LORA_NAME: Final[str] = "eval_adapter"
+
+# White-box SVD trajectory & bridge gate constants
+QWEN3_8B_NUM_LAYERS: Final[int] = 36
+DEFAULT_EARLY_BAND_END: Final[int] = 9
+DEFAULT_MID_BAND_START: Final[int] = 10
+DEFAULT_MID_BAND_END: Final[int] = 26
+SVD_TRACK_INDICES: Final[tuple[int, ...]] = (1, 2, 3, 4, 8, 16)
+SVD_CUM_ENERGY_KS: Final[tuple[int, ...]] = (1, 2, 4, 8)
+AUTOPSY_SVD_DIRNAME: Final[str] = "autopsy_svd"
+SVD_TRAJECTORY_FILENAME: Final[str] = "svd_trajectory.parquet"
+SVD_TRAJECTORY_JSONL_FILENAME: Final[str] = "svd_trajectory.jsonl"
+LOGIT_LENS_TRACKS_FILENAME: Final[str] = "logit_lens_tracks.md"
+SVD_BRIDGE_DIRNAME: Final[str] = "svd_bridge"
+UNLOCKED_EXAMPLES_FILENAME: Final[str] = "unlocked_examples.md"
+SVD_BRIDGE_CHORD_SCALE: Final[float] = 0.4
+FIG5_SVD_BRIDGE_STEM: Final[str] = "fig5_svd_tracks_bridge"
 HF_SYNC_IGNORE_PATTERNS: Final[tuple[str, ...]] = (
     "**/latest/**",
     f"**/{VERL_GLOBAL_STEP_PREFIX}*/**",
