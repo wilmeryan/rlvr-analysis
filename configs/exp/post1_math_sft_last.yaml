@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - override /task: math
+  - override /lora: r32
+  - override /algo: sft_replay
+
+algo:
+  source_run: post1_math_r32_s1
+
+post: post1_sft
+exp_group: post1_math_sft_${algo.mode}_r${lora.rank}
+exp_name: ${exp_group}_from_${algo.source_run}_s${seed}

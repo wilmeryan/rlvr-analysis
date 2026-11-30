@@ -10,6 +10,9 @@ if [[ -f .env ]]; then
   # shellcheck disable=SC1091
   source .env
   set +a
+  # Never let blank optional entries in .env hide GPUs or shadow Vast's CONTAINER_ID.
+  [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]] && unset CUDA_VISIBLE_DEVICES
+  [[ -z "${VAST_INSTANCE_ID:-}" ]] && unset VAST_INSTANCE_ID
 fi
 
 # Route all heavy caches onto Vast.ai's large /workspace mount if available

@@ -2,32 +2,207 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import os
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
+from rlvr_analysis.config import (
+    AdapterPaths,
+    EnvSettings,
+    RunPaths,
+    WorkspacePaths,
+    get_logger,
+    sync_hf_artifacts,
+)
+from rlvr_analysis.constants import (
+    CONFIGS_DIR,
+    DONE_MARKER_TEXT,
+    DR_GRPO_LOSS_AGG_MODE,
+    ENDOFTEXT_TOKEN,
+    GENERATION_CONFIG_FILENAME,
+    GRPO_ADV_ESTIMATOR,
+    HYDRA_CONFIG_NAME,
+    IM_END_TOKEN,
+    JSONL_GZ_SUFFIX,
+    MASKED_SECRET,
+    MODEL_CONFIG_FILENAME,
+    PASSTHROUGH_CHAT_TEMPLATE,
+    SECRET_ENV_VARS,
+    STALL_EXIT_CODE,
+    TEXT_ENCODING,
+    TOKENIZER_CONFIG_FILENAME,
+    UNTRACKED_GIT_SHA,
+    VERIFIER_FILE,
+    VERL_RESUME_MODE_AUTO,
+    VERL_ROLLOUT_ENGINE,
+    VERL_TRAINER_MODULE,
+    WANDB_MILESTONE_TABLE_KEY,
+    AlgoName,
+    EnvVar,
+    PromptTemplate,
+    SyncMode,
+)
+from rlvr_analysis.data.verifiers import compute_score
+from rlvr_analysis.io_utils import list_rollout_files, read_json_or_empty, write_json
 from rlvr_analysis.train.init_lora import validate_lora_targets
+from rlvr_analysis.train.telemetry import (
+    archive_and_prune_checkpoints,
+    build_rollout_metrics_jsonl,
+    collect_verl_eval_table_rows,
+    log_eval_table_to_wandb,
+)
+
+logger = get_logger(__name__)
+
+# HuggingFace tokenizer / generation config keys patched in the `verl` model view
+_CHAT_TEMPLATE_KEY = "chat_template"
+_ADDED_TOKENS_DECODER_KEY = "added_tokens_decoder"
+_TOKEN_CONTENT_KEY = "content"
+_EOS_TOKEN_ID_KEY = "eos_token_id"
+_VERL_LOGGERS_CONSOLE = "['console']"
+_VERL_LOGGERS_CONSOLE_WANDB = "['console','wandb']"
+_GZIP_COMPRESS_LEVEL = 6
+_HF_PUSH_MAX_ATTEMPTS = 4
+_HF_PUSH_BASE_BACKOFF_SEC = 5.0
+
+
+def push_hf_with_retries(
+    sync_fn: Callable[[], Any],
+    *,
+    max_attempts: int = _HF_PUSH_MAX_ATTEMPTS,
+    base_backoff_sec: float = _HF_PUSH_BASE_BACKOFF_SEC,
+) -> None:
+    """Run final HF Hub push with exponential backoff so transient Hub outages self-heal."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            sync_fn()
+            return
+        except Exception as exc:
+            if attempt + 1 >= attempts:
+                raise
+            delay = base_backoff_sec * (2**attempt)
+            logger.warning(
+                "HF Hub push attempt %d/%d failed (%s); retrying in %.1fs...",
+                attempt + 1,
+                attempts,
+                exc,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+
+def _write_view_json(dst: Path, payload: dict[str, Any], src: Path) -> None:
+    """Materialize a patched JSON config in the view dir (replacing any stale symlink)."""
+    if dst.is_symlink():
+        dst.unlink()
+    if payload or src.exists():
+        write_json(dst, payload)
+
+
+def prepare_verl_model_dir(
+    hf_path: str | Path,
+    template: PromptTemplate | str,
+    view_root: Path,
+) -> Path:
+    """Create a zero-copy symlink model directory with Base-model EOS & template alignment for verl."""
+    tpl = PromptTemplate(template)
+    candidate = Path(hf_path)
+    if candidate.is_dir():
+        src_dir = candidate.resolve()
+    else:
+        from huggingface_hub import snapshot_download
+
+        src_dir = Path(snapshot_download(repo_id=str(hf_path))).resolve()
+
+    def _find_special_id(tok_decoder: Any, token_str: str) -> int | None:
+        if isinstance(tok_decoder, dict):
+            for tid_str, meta in tok_decoder.items():
+                if isinstance(meta, dict) and meta.get(_TOKEN_CONTENT_KEY) == token_str:
+                    try:
+                        return int(tid_str)
+                    except ValueError:
+                        continue
+        return None
+
+    slug = str(hf_path).strip("/").replace("/", "__")
+    view_dir = (view_root / f"{slug}__{tpl}").resolve()
+    view_dir.mkdir(parents=True, exist_ok=True)
+
+    patched_names = {GENERATION_CONFIG_FILENAME, TOKENIZER_CONFIG_FILENAME}
+    for item in src_dir.iterdir():
+        if item.name in patched_names:
+            continue
+        dst = view_dir / item.name
+        target = item.resolve()
+        if dst.is_symlink() and dst.resolve() == target:
+            continue
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        dst.symlink_to(target)
+
+    tok_src = src_dir / TOKENIZER_CONFIG_FILENAME
+    tok_cfg = read_json_or_empty(tok_src)
+    if tpl in (PromptTemplate.NO_TEMPLATE, PromptTemplate.R1_THINK):
+        tok_cfg[_CHAT_TEMPLATE_KEY] = PASSTHROUGH_CHAT_TEMPLATE
+    _write_view_json(view_dir / TOKENIZER_CONFIG_FILENAME, tok_cfg, tok_src)
+
+    model_cfg = read_json_or_empty(src_dir / MODEL_CONFIG_FILENAME)
+    gen_src = src_dir / GENERATION_CONFIG_FILENAME
+    gen_cfg = read_json_or_empty(gen_src)
+
+    decoder = tok_cfg.get(_ADDED_TOKENS_DECODER_KEY, {})
+    im_end_id = _find_special_id(decoder, IM_END_TOKEN)
+    eot_id = _find_special_id(decoder, ENDOFTEXT_TOKEN)
+    raw_existing = gen_cfg.get(_EOS_TOKEN_ID_KEY, model_cfg.get(_EOS_TOKEN_ID_KEY))
+    existing_ids: list[int] = []
+    if isinstance(raw_existing, int):
+        existing_ids.append(raw_existing)
+    elif isinstance(raw_existing, list):
+        existing_ids.extend(int(x) for x in raw_existing if isinstance(x, int))
+
+    eos_ids: list[int] = []
+    for tid in [*existing_ids, eot_id, im_end_id]:
+        if tid is not None and tid not in eos_ids:
+            eos_ids.append(tid)
+    if eos_ids:
+        gen_cfg[_EOS_TOKEN_ID_KEY] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
+    _write_view_json(view_dir / GENERATION_CONFIG_FILENAME, gen_cfg, gen_src)
+
+    return view_dir
 
 
 def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
     """Hard-fail before spending GPU credits if any locked Post 1 invariant is violated."""
-    if cfg.algo.name != "dr_grpo":
-        raise ValueError(f"launch_verl.py expects algo=dr_grpo, got '{cfg.algo.name}'.")
-    if cfg.algo.adv_estimator != "grpo":
-        raise ValueError(f"adv_estimator must be 'grpo', got '{cfg.algo.adv_estimator}'.")
+    if str(cfg.algo.name) != AlgoName.DR_GRPO.value:
+        raise ValueError(f"launch_verl.py expects algo={AlgoName.DR_GRPO}, got '{cfg.algo.name}'.")
+    if cfg.algo.adv_estimator != GRPO_ADV_ESTIMATOR:
+        raise ValueError(
+            f"adv_estimator must be '{GRPO_ADV_ESTIMATOR}', got '{cfg.algo.adv_estimator}'."
+        )
     if bool(cfg.algo.norm_adv_by_std_in_grpo):
         raise ValueError("Dr. GRPO invariant violated: norm_adv_by_std_in_grpo must be False.")
-    if cfg.algo.loss_agg_mode != "seq-mean-token-sum-norm":
+    if cfg.algo.loss_agg_mode != DR_GRPO_LOSS_AGG_MODE:
         raise ValueError(
-            f"Dr. GRPO invariant violated: loss_agg_mode must be 'seq-mean-token-sum-norm', got '{cfg.algo.loss_agg_mode}'."
+            f"Dr. GRPO invariant violated: loss_agg_mode must be '{DR_GRPO_LOSS_AGG_MODE}', "
+            f"got '{cfg.algo.loss_agg_mode}'."
         )
     if int(cfg.algo.loss_scale_factor) != int(cfg.model.max_response_tokens):
         raise ValueError(
@@ -41,202 +216,489 @@ def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
     validate_lora_targets(list(cfg.lora.target_modules))
 
 
-def get_or_create_wandb_id(run_dir: Path) -> str:
+def get_or_create_wandb_id(run_dir: Path | RunPaths) -> str:
     """Persist a stable W&B run ID so Vast.ai auto-resume continues the exact same W&B run."""
-    id_file = run_dir / "wandb_id.txt"
-    if id_file.exists():
-        return id_file.read_text().strip()
+    paths = RunPaths.coerce(run_dir)
+    if paths.wandb_id_file.exists():
+        return paths.wandb_id_file.read_text(encoding=TEXT_ENCODING).strip()
     run_id = secrets.token_hex(4)
-    id_file.write_text(run_id + "\n")
+    paths.wandb_id_file.write_text(run_id + "\n", encoding=TEXT_ENCODING)
     return run_id
 
 
-def build_verl_command(cfg: DictConfig, run_dir: Path) -> tuple[list[str], dict[str, str]]:
+def build_verl_command(
+    cfg: DictConfig,
+    run_dir: Path | RunPaths,
+    model_path_override: str | Path | None = None,
+    env_settings: EnvSettings | None = None,
+) -> tuple[list[str], dict[str, str]]:
     """Translate resolved Hydra config into exact `python -m verl.trainer.main_ppo` CLI args + env."""
     assert_dr_grpo_invariants(cfg)
 
-    verifier_path = str(Path("rlvr_analysis/data/verifiers.py").resolve())
-    ckpt_dir = run_dir / "checkpoints"
-    rollout_train_dir = run_dir / "rollouts_train"
-    rollout_eval_dir = run_dir / "rollouts_eval"
+    paths = RunPaths.coerce(run_dir)
+    settings = env_settings or EnvSettings()
+    effective_model_path = (
+        str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
+    )
 
-    # Strictly on-policy: 1 optimizer update per rollout batch
-    # ppo_mini_batch_size equals train_batch_size (prompts_per_step)
     prompts_per_step = int(cfg.algo.prompts_per_step)
     target_modules_str = "[" + ",".join(str(m) for m in cfg.lora.target_modules) + "]"
-    logger_list = "['console','wandb']" if bool(cfg.logging.use_wandb) else "['console']"
+    use_wandb = bool(cfg.logging.use_wandb)
+    wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
 
+    verl_overrides: dict[str, Any] = {
+        # Data
+        "data.train_files": cfg.task.train_file,
+        "data.val_files": cfg.task.val_file,
+        "data.train_batch_size": prompts_per_step,
+        "data.max_prompt_length": cfg.model.max_prompt_tokens,
+        "data.max_response_length": cfg.model.max_response_tokens,
+        "data.filter_overlong_prompts": True,
+        "data.truncation": "error",
+        "data.seed": cfg.seed,
+        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False)
+        "actor_rollout_ref.model.path": effective_model_path,
+        "actor_rollout_ref.model.lora_rank": cfg.lora.rank,
+        "actor_rollout_ref.model.lora_alpha": cfg.lora.alpha,
+        "actor_rollout_ref.model.target_modules": target_modules_str,
+        "actor_rollout_ref.model.lora_adapter_path": cfg.lora.init_adapter_dir,
+        "actor_rollout_ref.model.lora.merge": cfg.lora.merge,
+        "actor_rollout_ref.model.enable_gradient_checkpointing": cfg.infra.gradient_checkpointing,
+        # Unbiased Dr. GRPO objective
+        "algorithm.adv_estimator": cfg.algo.adv_estimator,
+        "algorithm.norm_adv_by_std_in_grpo": cfg.algo.norm_adv_by_std_in_grpo,
+        "actor_rollout_ref.actor.loss_agg_mode": cfg.algo.loss_agg_mode,
+        "actor_rollout_ref.actor.loss_scale_factor": cfg.algo.loss_scale_factor,
+        "actor_rollout_ref.actor.use_kl_loss": cfg.algo.use_kl_loss,
+        "actor_rollout_ref.actor.kl_loss_coef": cfg.algo.kl_loss_coef,
+        "actor_rollout_ref.actor.ppo_epochs": cfg.algo.ppo_epochs,
+        "actor_rollout_ref.actor.clip_ratio": cfg.algo.clip_ratio,
+        "actor_rollout_ref.actor.ppo_mini_batch_size": prompts_per_step,
+        "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": cfg.infra.ppo_micro_batch_size_per_gpu,
+        # Optimizer
+        "actor_rollout_ref.actor.optim.lr": cfg.algo.lr,
+        "actor_rollout_ref.actor.optim.lr_warmup_steps": cfg.algo.warmup_steps,
+        "actor_rollout_ref.actor.optim.weight_decay": cfg.algo.weight_decay,
+        "actor_rollout_ref.actor.grad_clip": cfg.algo.grad_clip,
+        "actor_rollout_ref.actor.fsdp_config.param_offload": cfg.infra.param_offload,
+        "actor_rollout_ref.actor.fsdp_config.optimizer_offload": cfg.infra.optimizer_offload,
+        # vLLM rollout engine + sampler-learner KL telemetry
+        "actor_rollout_ref.rollout.name": VERL_ROLLOUT_ENGINE,
+        "actor_rollout_ref.rollout.n": cfg.algo.group_size,
+        "actor_rollout_ref.rollout.temperature": cfg.algo.temperature,
+        "actor_rollout_ref.rollout.top_p": cfg.algo.top_p,
+        "actor_rollout_ref.rollout.calculate_log_probs": cfg.algo.calculate_log_probs,
+        "actor_rollout_ref.rollout.tensor_model_parallel_size": cfg.infra.tensor_model_parallel_size,
+        "actor_rollout_ref.rollout.gpu_memory_utilization": cfg.infra.vllm_gpu_memory_utilization,
+        "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": cfg.infra.log_prob_micro_batch_size_per_gpu,
+        "actor_rollout_ref.rollout.val_kwargs.do_sample": True,
+        "actor_rollout_ref.rollout.val_kwargs.temperature": cfg.eval.temperature,
+        "actor_rollout_ref.rollout.val_kwargs.top_p": cfg.eval.top_p,
+        "actor_rollout_ref.rollout.val_kwargs.n": cfg.eval.n_samples,
+        # Custom binary 0/1 rule verifier
+        "custom_reward_function.path": VERIFIER_FILE,
+        "custom_reward_function.name": compute_score.__name__,
+        # Trainer, logging, checkpoints & rollout archiving
+        "trainer.nnodes": cfg.infra.nnodes,
+        "trainer.n_gpus_per_node": cfg.infra.n_gpus_per_node,
+        "trainer.total_training_steps": cfg.task.total_steps,
+        "trainer.test_freq": cfg.task.eval_freq,
+        "trainer.save_freq": cfg.task.save_freq,
+        "trainer.val_before_train": True,
+        "trainer.resume_mode": cfg.infra.resume_mode,
+        "trainer.default_local_dir": paths.checkpoints_dir,
+        "trainer.rollout_data_dir": paths.rollouts_train_dir,
+        "trainer.validation_data_dir": paths.rollouts_eval_dir,
+        "trainer.logger": _VERL_LOGGERS_CONSOLE_WANDB if use_wandb else _VERL_LOGGERS_CONSOLE,
+        "trainer.project_name": wandb_project,
+        "trainer.experiment_name": cfg.exp_name,
+    }
     cmd = [
         sys.executable,
         "-m",
-        "verl.trainer.main_ppo",
-        # Data
-        f"data.train_files={cfg.task.train_file}",
-        f"data.val_files={cfg.task.val_file}",
-        f"data.train_batch_size={prompts_per_step}",
-        f"data.max_prompt_length={cfg.model.max_prompt_tokens}",
-        f"data.max_response_length={cfg.model.max_response_tokens}",
-        "data.filter_overlong_prompts=True",
-        "data.truncation=error",
-        f"data.seed={cfg.seed}",
-        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False)
-        f"actor_rollout_ref.model.path={cfg.model.hf_path}",
-        f"actor_rollout_ref.model.lora_rank={cfg.lora.rank}",
-        f"actor_rollout_ref.model.lora_alpha={cfg.lora.alpha}",
-        f"actor_rollout_ref.model.target_modules={target_modules_str}",
-        f"actor_rollout_ref.model.lora_adapter_path={cfg.lora.init_adapter_dir}",
-        f"actor_rollout_ref.model.lora.merge={cfg.lora.merge}",
-        f"actor_rollout_ref.model.enable_gradient_checkpointing={cfg.infra.gradient_checkpointing}",
-        # Unbiased Dr. GRPO objective
-        f"algorithm.adv_estimator={cfg.algo.adv_estimator}",
-        f"algorithm.norm_adv_by_std_in_grpo={cfg.algo.norm_adv_by_std_in_grpo}",
-        f"actor_rollout_ref.actor.loss_agg_mode={cfg.algo.loss_agg_mode}",
-        f"actor_rollout_ref.actor.loss_scale_factor={cfg.algo.loss_scale_factor}",
-        f"actor_rollout_ref.actor.use_kl_loss={cfg.algo.use_kl_loss}",
-        f"actor_rollout_ref.actor.kl_loss_coef={cfg.algo.kl_loss_coef}",
-        f"actor_rollout_ref.actor.ppo_epochs={cfg.algo.ppo_epochs}",
-        f"actor_rollout_ref.actor.clip_ratio={cfg.algo.clip_ratio}",
-        f"actor_rollout_ref.actor.ppo_mini_batch_size={prompts_per_step}",
-        f"actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu={cfg.infra.ppo_micro_batch_size_per_gpu}",
-        # Optimizer
-        f"actor_rollout_ref.actor.optim.lr={cfg.algo.lr}",
-        f"actor_rollout_ref.actor.optim.lr_warmup_steps={cfg.algo.warmup_steps}",
-        f"actor_rollout_ref.actor.optim.weight_decay={cfg.algo.weight_decay}",
-        f"actor_rollout_ref.actor.grad_clip={cfg.algo.grad_clip}",
-        f"actor_rollout_ref.actor.fsdp_config.param_offload={cfg.infra.param_offload}",
-        f"actor_rollout_ref.actor.fsdp_config.optimizer_offload={cfg.infra.optimizer_offload}",
-        # vLLM rollout engine + sampler-learner KL telemetry
-        "actor_rollout_ref.rollout.name=vllm",
-        f"actor_rollout_ref.rollout.n={cfg.algo.group_size}",
-        f"actor_rollout_ref.rollout.temperature={cfg.algo.temperature}",
-        f"actor_rollout_ref.rollout.top_p={cfg.algo.top_p}",
-        f"actor_rollout_ref.rollout.calculate_log_probs={cfg.algo.calculate_log_probs}",
-        f"actor_rollout_ref.rollout.tensor_model_parallel_size={cfg.infra.tensor_model_parallel_size}",
-        f"actor_rollout_ref.rollout.gpu_memory_utilization={cfg.infra.vllm_gpu_memory_utilization}",
-        f"actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu={cfg.infra.log_prob_micro_batch_size_per_gpu}",
-        "actor_rollout_ref.rollout.val_kwargs.do_sample=True",
-        f"actor_rollout_ref.rollout.val_kwargs.temperature={cfg.eval.temperature}",
-        f"actor_rollout_ref.rollout.val_kwargs.top_p={cfg.eval.top_p}",
-        f"actor_rollout_ref.rollout.val_kwargs.n={cfg.eval.n_samples}",
-        # Custom binary 0/1 rule verifier
-        f"custom_reward_function.path={verifier_path}",
-        "custom_reward_function.name=compute_score",
-        # Trainer, logging, checkpoints & rollout archiving
-        f"trainer.nnodes={cfg.infra.nnodes}",
-        f"trainer.n_gpus_per_node={cfg.infra.n_gpus_per_node}",
-        f"trainer.total_training_steps={cfg.task.total_steps}",
-        f"trainer.test_freq={cfg.task.eval_freq}",
-        f"trainer.save_freq={cfg.task.save_freq}",
-        "trainer.val_before_train=True",
-        f"trainer.resume_mode={cfg.infra.resume_mode}",
-        f"trainer.default_local_dir={ckpt_dir}",
-        f"trainer.rollout_data_dir={rollout_train_dir}",
-        f"trainer.validation_data_dir={rollout_eval_dir}",
-        f"trainer.logger={logger_list}",
-        f"trainer.project_name={cfg.logging.wandb_project}",
-        f"trainer.experiment_name={cfg.exp_name}",
+        VERL_TRAINER_MODULE,
+        *(f"{key}={value}" for key, value in verl_overrides.items()),
     ]
 
-    env_updates: dict[str, str] = {}
-    if bool(cfg.logging.use_wandb):
-        env_updates["WANDB_PROJECT"] = str(cfg.logging.wandb_project)
-        env_updates["WANDB_RUN_GROUP"] = str(cfg.exp_group)
-        env_updates["WANDB_TAGS"] = ",".join(str(t) for t in cfg.logging.tags)
-        env_updates["WANDB_RESUME"] = "allow"
-        if cfg.logging.wandb_entity:
-            env_updates["WANDB_ENTITY"] = str(cfg.logging.wandb_entity)
-
+    env_updates = (
+        settings.build_wandb_env(
+            exp_group=str(cfg.exp_group),
+            tags=[str(t) for t in cfg.logging.tags],
+            cfg_project=wandb_project,
+            cfg_entity=wandb_entity,
+        )
+        if use_wandb
+        else {}
+    )
     return cmd, env_updates
 
 
-def compress_train_rollouts(rollout_dir: Path) -> int:
-    """Gzip raw step_*.jsonl rollout dumps to keep 500-step archives at ~60 MB."""
+def compress_train_rollouts(
+    rollout_dir: Path,
+    keep_newest_uncompressed: bool = False,
+) -> int:
+    """Gzip raw step_*.jsonl rollout dumps (skipping the newest active file when mid-run)."""
     if not rollout_dir.exists():
         return 0
+
+    files = list_rollout_files(rollout_dir, include_gzipped=False)
+    targets = files[:-1] if keep_newest_uncompressed else files
     compressed = 0
-    for jsonl in sorted(rollout_dir.glob("*.jsonl")):
-        gz_path = jsonl.with_suffix(".jsonl.gz")
-        with jsonl.open("rb") as src, gzip.open(gz_path, "wb", compresslevel=6) as dst:
+    for jsonl in targets:
+        gz_path = jsonl.with_suffix(JSONL_GZ_SUFFIX)
+        with (
+            jsonl.open("rb") as src,
+            gzip.open(gz_path, "wb", compresslevel=_GZIP_COMPRESS_LEVEL) as dst,
+        ):
             shutil.copyfileobj(src, dst)
         jsonl.unlink()
         compressed += 1
     return compressed
 
 
-def prune_optimizer_shards(ckpt_dir: Path, milestone_steps: set[int]) -> None:
-    """Keep lightweight PEFT lora_adapter directories at milestones; strip heavy FSDP/optim files."""
-    if not ckpt_dir.exists():
-        return
-    step_dirs = sorted(ckpt_dir.glob("global_step_*"))
-    for step_dir in step_dirs:
-        try:
-            step = int(step_dir.name.replace("global_step_", ""))
-        except ValueError:
-            continue
-        adapter_src = step_dir / "actor" / "lora_adapter"
-        if step in milestone_steps and adapter_src.exists():
-            dst = ckpt_dir / f"step_{step}"
-            if not dst.exists():
-                shutil.copytree(adapter_src, dst)
-        # Remove heavy FSDP/optimizer shards once run completes cleanly
-        shutil.rmtree(step_dir, ignore_errors=True)
+def _terminate_process_group(proc: subprocess.Popen[str], stop_ray: bool = False) -> None:
+    """Terminate an entire POSIX process group (and optionally Ray workers) after a hang."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=3.0)
+            return
+        os.killpg(pgid, signal.SIGKILL)
+    if stop_ray and shutil.which("ray"):
+        with contextlib.suppress(Exception):
+            subprocess.run(["ray", "stop", "--force"], check=False, capture_output=True, timeout=10)
 
 
-def _git_commit() -> str:
+def _run_with_tee_and_watcher(
+    cmd: list[str],
+    env: dict[str, str],
+    paths: RunPaths,
+    milestones: set[int],
+    *,
+    group_size: int = 8,
+    poll_interval_sec: float = 15.0,
+    stall_timeout_sec: float | None = None,
+    hf_sync_interval_sec: float = 300.0,
+    sync_fn: Callable[[], None] | None = None,
+    stop_ray_on_stall: bool = False,
+) -> int:
+    """Stream verl output to console + `train.log`, pruning shards, syncing HF, and catching hangs."""
+    stop_event = threading.Event()
+    paths.root.mkdir(parents=True, exist_ok=True)
+    last_output_ts = time.monotonic()
+    last_hf_sync_ts = time.monotonic()
+    last_synced_stats_size = (
+        paths.lora_stats_file.stat().st_size if paths.lora_stats_file.exists() else 0
+    )
+    stalled = False
+    proc_holder: list[subprocess.Popen[str]] = []
+
+    def _watcher() -> None:
+        nonlocal last_hf_sync_ts, last_synced_stats_size, stalled
+        while not stop_event.wait(poll_interval_sec):
+            try:
+                archive_and_prune_checkpoints(
+                    ckpt_dir=paths.checkpoints_dir,
+                    milestone_steps=milestones,
+                    lora_stats_path=paths.lora_stats_file,
+                    is_final=False,
+                    require_verl_marker=True,
+                )
+                compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=True)
+
+                now = time.monotonic()
+                cur_stats_size = (
+                    paths.lora_stats_file.stat().st_size if paths.lora_stats_file.exists() else 0
+                )
+                if (
+                    sync_fn is not None
+                    and cur_stats_size > last_synced_stats_size
+                    and (now - last_hf_sync_ts) >= hf_sync_interval_sec
+                ):
+                    build_rollout_metrics_jsonl(
+                        rollout_train_dir=paths.rollouts_train_dir,
+                        out_metrics_path=paths.metrics_file,
+                        train_log_path=paths.train_log_file,
+                        group_size=group_size,
+                    )
+                    sync_fn()
+                    last_synced_stats_size = cur_stats_size
+                    last_hf_sync_ts = now
+
+                if (
+                    stall_timeout_sec is not None
+                    and stall_timeout_sec > 0
+                    and proc_holder
+                    and (now - last_output_ts) > stall_timeout_sec
+                ):
+                    stalled = True
+                    logger.error(
+                        "Detected verl stall (no output for %.1fs > %.1fs); terminating process group.",
+                        now - last_output_ts,
+                        stall_timeout_sec,
+                    )
+                    _terminate_process_group(proc_holder[0], stop_ray=stop_ray_on_stall)
+                    return
+            except Exception as exc:
+                logger.warning("Live checkpoint watcher error: %s", exc)
+
+    watcher = threading.Thread(target=_watcher, daemon=True)
+    watcher.start()
+    rc = 1
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    except Exception:
-        return "untracked"
+        with paths.train_log_file.open("a", encoding=TEXT_ENCODING) as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            proc_holder.append(proc)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                last_output_ts = time.monotonic()
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log_fh.write(line)
+                log_fh.flush()
+            rc = proc.wait()
+    finally:
+        stop_event.set()
+        watcher.join(timeout=5.0)
+
+    if stalled:
+        raise TimeoutError(f"verl stalled with no output for > {stall_timeout_sec}s")
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return rc
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+def run_verl_with_resilience(
+    cmd: list[str],
+    env: dict[str, str],
+    paths: RunPaths,
+    milestones: set[int],
+    *,
+    allow_auto_resume: bool = True,
+    max_retries: int = 2,
+    retry_backoff_sec: float = 15.0,
+    group_size: int = 8,
+    poll_interval_sec: float = 15.0,
+    stall_timeout_sec: float | None = None,
+    hf_sync_interval_sec: float = 300.0,
+    sync_fn: Callable[[], None] | None = None,
+    stop_ray_on_stall: bool = False,
+) -> int:
+    """Execute `verl` with stall detection, incremental HF sync, and bounded auto-resume retries."""
+    effective_retries = max(0, int(max_retries)) if allow_auto_resume else 0
+    for attempt in range(effective_retries + 1):
+        try:
+            return _run_with_tee_and_watcher(
+                cmd=cmd,
+                env=env,
+                paths=paths,
+                milestones=milestones,
+                group_size=group_size,
+                poll_interval_sec=poll_interval_sec,
+                stall_timeout_sec=stall_timeout_sec,
+                hf_sync_interval_sec=hf_sync_interval_sec,
+                sync_fn=sync_fn,
+                stop_ray_on_stall=stop_ray_on_stall,
+            )
+        except (TimeoutError, subprocess.CalledProcessError) as exc:
+            archive_and_prune_checkpoints(
+                ckpt_dir=paths.checkpoints_dir,
+                milestone_steps=milestones,
+                lora_stats_path=paths.lora_stats_file,
+                is_final=False,
+            )
+            compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=False)
+            if sync_fn is not None:
+                with contextlib.suppress(Exception):
+                    sync_fn()
+            if attempt >= effective_retries:
+                raise
+            logger.warning(
+                "Attempt %d/%d failed (%s); auto-resuming in %.1fs via resume_mode=auto...",
+                attempt + 1,
+                effective_retries + 1,
+                exc,
+                retry_backoff_sec,
+            )
+            time.sleep(retry_backoff_sec)
+    return 1
+
+
+def format_dry_run_command(cmd: list[str], env_updates: dict[str, str]) -> str:
+    """Format the resolved `verl` CLI command and env exports for `--dry-run`, masking secrets."""
+    lines = ["=== DRY RUN (verl command) ==="]
+    for k, v in env_updates.items():
+        rendered = MASKED_SECRET if k in SECRET_ENV_VARS else v
+        lines.append(f"export {k}={shlex.quote(rendered)}")
+    lines.append(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
+    return "\n".join(lines) + "\n"
+
+
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
-    run_dir = Path(cfg.runs_root) / str(cfg.exp_name)
-    cmd, env_updates = build_verl_command(cfg, run_dir)
+    ws = WorkspacePaths.from_config(cfg)
+    paths = ws.run(str(cfg.exp_name))
+    settings = EnvSettings()
 
     if bool(cfg.dry_run):
-        print("=== DRY RUN (verl command) ===")
-        for k, v in env_updates.items():
-            print(f"export {k}={shlex.quote(v)}")
-        print(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
+        cmd, env_updates = build_verl_command(cfg, paths, env_settings=settings)
+        sys.stdout.write(format_dry_run_command(cmd, env_updates))
         return
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "config_resolved.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
-    (run_dir / "git_commit.txt").write_text(_git_commit() + "\n")
+    settings.apply_runtime_env(create_cache_dirs=True)
 
-    # Ensure deterministic Step-0 A_0 exists and is archived into checkpoints/step_0/
-    init_adapter = Path(cfg.lora.init_adapter_dir)
-    if not (init_adapter / "adapter_model.safetensors").exists():
+    def _push_hf() -> None:
+        sync_hf_artifacts(
+            SyncMode.PUSH,
+            subpath=paths.root,
+            repo=cfg.logging.get("hf_backup_repo"),
+            cfg_enabled=cfg.logging.get("hf_sync_enabled"),
+            settings=settings,
+            ws=ws,
+        )
+
+    # If training already succeeded locally (TRAINED exists) but the final HF push failed earlier,
+    # never relaunch verl from step 0 (latest/ was already finalized); just retry the push + DONE.
+    if paths.trained_file.exists() and not paths.done_file.exists():
+        logger.info(
+            "Run %s already finished training (%s present); retrying final HF Hub sync only.",
+            cfg.exp_name,
+            paths.trained_file,
+        )
+        push_hf_with_retries(_push_hf)
+        paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
+        return
+
+    view_dir = prepare_verl_model_dir(
+        hf_path=str(cfg.model.hf_path),
+        template=PromptTemplate(cfg.task.template),
+        view_root=ws.model_views_dir,
+    )
+    cmd, env_updates = build_verl_command(
+        cfg,
+        paths,
+        model_path_override=view_dir,
+        env_settings=settings,
+    )
+
+    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.config_resolved_file.write_text(
+        OmegaConf.to_yaml(cfg, resolve=True), encoding=TEXT_ENCODING
+    )
+    try:
+        git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        git_sha = UNTRACKED_GIT_SHA
+    paths.git_commit_file.write_text(git_sha + "\n", encoding=TEXT_ENCODING)
+
+    init_adapter = Path(str(cfg.lora.init_adapter_dir))
+    if not AdapterPaths(root=init_adapter).has_weights():
         raise FileNotFoundError(
             f"Missing Step-0 A_0 adapter at {init_adapter}. Run `make init-lora` first."
         )
-    step0_dst = run_dir / "checkpoints" / "step_0"
-    if not step0_dst.exists():
-        shutil.copytree(init_adapter, step0_dst)
+    if not paths.step0_dir.exists():
+        shutil.copytree(init_adapter, paths.step0_dir)
 
+    wandb_run_id: str | None = None
     if bool(cfg.logging.use_wandb):
-        env_updates["WANDB_RUN_ID"] = get_or_create_wandb_id(run_dir)
+        wandb_run_id = get_or_create_wandb_id(paths)
+        env_updates[EnvVar.WANDB_RUN_ID.value] = wandb_run_id
 
-    env = os.environ.copy()
-    env.update(env_updates)
+    env = settings.build_subprocess_env(env_updates)
+    milestones = {int(s) for s in cfg.task.milestone_steps}
 
-    print(f"[launch_verl] Starting {cfg.exp_name} (run_dir={run_dir})")
+    stall_sec = (
+        float(settings.stall_timeout_minutes) * 60.0 if settings.stall_timeout_minutes > 0 else None
+    )
+    logger.info("Starting %s (run_dir=%s)", cfg.exp_name, paths.root)
     exit_code = 0
     try:
-        subprocess.run(cmd, env=env, check=True)
-    except subprocess.CalledProcessError as exc:
-        exit_code = exc.returncode
+        run_verl_with_resilience(
+            cmd=cmd,
+            env=env,
+            paths=paths,
+            milestones=milestones,
+            allow_auto_resume=(str(cfg.infra.resume_mode) == VERL_RESUME_MODE_AUTO),
+            max_retries=settings.max_auto_retries,
+            group_size=int(cfg.algo.group_size),
+            stall_timeout_sec=stall_sec,
+            hf_sync_interval_sec=max(60.0, float(settings.hf_sync_interval_minutes) * 60.0),
+            sync_fn=_push_hf,
+            stop_ray_on_stall=True,
+        )
+    except (TimeoutError, subprocess.CalledProcessError) as exc:
+        exit_code = (
+            exc.returncode if isinstance(exc, subprocess.CalledProcessError) else STALL_EXIT_CODE
+        )
         raise
     finally:
-        n_gz = compress_train_rollouts(run_dir / "rollouts_train")
-        print(f"[launch_verl] Gzipped {n_gz} training rollout files.")
+        n_gz = compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=False)
+        n_metrics = build_rollout_metrics_jsonl(
+            rollout_train_dir=paths.rollouts_train_dir,
+            out_metrics_path=paths.metrics_file,
+            train_log_path=paths.train_log_file,
+            group_size=int(cfg.algo.group_size),
+        )
+        logger.info(
+            "Gzipped %d rollout file(s); wrote %d step(s) to %s.",
+            n_gz,
+            n_metrics,
+            paths.metrics_file,
+        )
+        archive_and_prune_checkpoints(
+            ckpt_dir=paths.checkpoints_dir,
+            milestone_steps=milestones,
+            lora_stats_path=paths.lora_stats_file,
+            is_final=(exit_code == 0),
+        )
         if exit_code == 0:
-            milestones = {int(s) for s in cfg.task.milestone_steps}
-            prune_optimizer_shards(run_dir / "checkpoints", milestones)
-            (run_dir / "DONE").write_text("ok\n")
-        if str(cfg.logging.hf_sync_enabled) == "1" and cfg.logging.hf_backup_repo:
-            subprocess.run(["bash", "scripts/sync_hf.sh", "push", str(run_dir)], check=False)
+            # Record durable local training completion before network uploads so a failed HF push
+            # never triggers a full retrain on resume (only a sync retry).
+            paths.trained_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
+            if bool(cfg.logging.use_wandb) and bool(cfg.eval.get("log_wandb_table", True)):
+                with contextlib.suppress(Exception):
+                    table_rows = collect_verl_eval_table_rows(
+                        paths.rollouts_eval_dir, milestone_steps=milestones
+                    )
+                    wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
+                    log_eval_table_to_wandb(
+                        table_rows,
+                        project=wandb_project,
+                        entity=wandb_entity,
+                        name=str(cfg.exp_name),
+                        group=str(cfg.exp_group),
+                        tags=[str(t) for t in cfg.logging.tags],
+                        table_key=WANDB_MILESTONE_TABLE_KEY,
+                        run_id=wandb_run_id,
+                    )
+            try:
+                push_hf_with_retries(_push_hf)
+            except Exception as exc:
+                logger.error(
+                    "Final HF Hub backup failed after retries (training preserved via %s; "
+                    "re-running will retry sync only without retraining). Refusing to write %s: %s",
+                    paths.trained_file,
+                    paths.done_file,
+                    exc,
+                )
+                raise
+            # Write DONE only after final W&B table upload and HF Hub backup succeed, so
+            # external watchers (`rlvr watch --auto-stop-on-done`) never stop mid-upload.
+            paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
+        else:
+            try:
+                _push_hf()
+            except Exception as exc:
+                logger.warning("Best-effort HF Hub backup after failed run failed: %s", exc)
 
 
 if __name__ == "__main__":

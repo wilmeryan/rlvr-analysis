@@ -6,8 +6,8 @@ val_file: data/processed/math_val_200.parquet
 full_val_file: data/processed/math_500_full.parquet
 total_steps: 200
 eval_freq: 25
-save_freq: 25
-milestone_steps: [0, 10, 25, 50, 100, 150, 200]
+save_freq: 10
+milestone_steps: [0, 10, 20, 50, 100, 150, 200]
 val_strata:
   easy_l1_2: 50
   med_l3_4: 75

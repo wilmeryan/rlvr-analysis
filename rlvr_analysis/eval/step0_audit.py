@@ -7,17 +7,61 @@ into `runs/step0_audit/manual_check.md` for Gate 1 manual grading inspection.
 
 from __future__ import annotations
 
-import json
 import math
-from pathlib import Path
+from collections import defaultdict
 
 import hydra
-import pandas as pd
 from omegaconf import DictConfig
 
-from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt
-from rlvr_analysis.data.verifiers import compute_score
+from rlvr_analysis.config import EnvSettings, WorkspacePaths, get_logger
+from rlvr_analysis.constants import (
+    CONFIGS_DIR,
+    DEFAULT_MATH_LEVEL,
+    HF_KK_REPO,
+    HF_MATH500_REPO,
+    HF_TEST_SPLIT,
+    HYDRA_CONFIG_NAME,
+    KK_AUDIT_COUNTS_BY_N,
+    KK_AUDIT_HELD_OUT_COUNT,
+    KK_AUDIT_HELD_OUT_N,
+    KK_AUDIT_SEED,
+    MATH_AUDIT_STRATA,
+    MATH_VAL_SEED,
+    TEXT_ENCODING,
+    DataSplit,
+    PromptTemplate,
+    TaskName,
+    kk_difficulty_label,
+)
+from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt, stop_strings_for_template
+from rlvr_analysis.data.verifiers import verify_completion
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
+from rlvr_analysis.io_utils import write_json
+from rlvr_analysis.schemas import (
+    AuditRollout,
+    AuditVariantSummary,
+    EvalQuestion,
+    dataset_rows_from_frame,
+    load_dataset_rows,
+)
+
+logger = get_logger(__name__)
+
+# The n=8 bucket is reported per-bucket but excluded from the headline (core) audit averages.
+_HELD_OUT_DIFFICULTY = kk_difficulty_label(KK_AUDIT_HELD_OUT_N)
+_MAX_PARSE_FAIL_RATE = 0.15
+_MANUAL_CHECK_ROLLOUTS = 15
+_MANUAL_CHECK_PREVIEW_CHARS = 1200
+_PASS_K = 8
+_VLLM_GPU_MEMORY_UTILIZATION = 0.85
+
+
+def _mean(values: list[float] | list[int]) -> float:
+    return sum(values) / len(values)
+
+
+def _bucket_means(by_bucket: dict[str, list[float]]) -> dict[str, float]:
+    return {bucket: _mean(vals) for bucket, vals in sorted(by_bucket.items())}
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -27,173 +71,202 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
-def _load_eval_questions(task: str) -> list[dict]:
-    if task == "math":
-        path = Path("data/processed/math_val_200.parquet")
-        if path.exists():
-            df = pd.read_parquet(path)
-            return [
-                {
-                    "prompt_id": row["extra_info"]["prompt_id"],
-                    "question": row["extra_info"]["question"],
-                    "difficulty": row["extra_info"]["difficulty"],
-                    "ground_truth": row["reward_model"]["ground_truth"],
-                }
-                for _, row in df.iterrows()
-            ]
+def _load_eval_questions(task: TaskName, ws: WorkspacePaths) -> list[EvalQuestion]:
+    if task is TaskName.MATH:
+        if ws.math_val_200_file.exists():
+            rows = load_dataset_rows(ws.math_val_200_file)
+            return [EvalQuestion.from_dataset_row(row) for row in rows]
         from datasets import load_dataset
 
-        from rlvr_analysis.data.build_math import level_to_bucket, stratify_math_500
+        from rlvr_analysis.data.build_math import (
+            MathRecordKey,
+            level_to_bucket,
+            stratify_math_500,
+        )
         from rlvr_analysis.data.verifiers import extract_last_boxed
 
-        ds = list(load_dataset("HuggingFaceH4/MATH-500", split="test"))
-        sampled = stratify_math_500(ds, {"easy_l1_2": 50, "med_l3_4": 75, "hard_l5": 75}, seed=42)
+        ds = list(load_dataset(HF_MATH500_REPO, split=HF_TEST_SPLIT))
+        sampled = stratify_math_500(ds, MATH_AUDIT_STRATA, seed=MATH_VAL_SEED)
         return [
-            {
-                "prompt_id": f"math_audit_{i:04d}",
-                "question": str(r["problem"]).strip(),
-                "difficulty": level_to_bucket(r.get("level", 3)),
-                "ground_truth": str(
-                    r.get("answer") or extract_last_boxed(str(r.get("solution", ""))) or ""
+            EvalQuestion(
+                prompt_id=f"math_audit_{i:04d}",
+                question=str(r[MathRecordKey.PROBLEM]).strip(),
+                difficulty=level_to_bucket(r.get(MathRecordKey.LEVEL, DEFAULT_MATH_LEVEL)).value,
+                ground_truth=str(
+                    r.get(MathRecordKey.ANSWER)
+                    or extract_last_boxed(str(r.get(MathRecordKey.SOLUTION, "")))
+                    or ""
                 ),
-            }
+            )
             for i, r in enumerate(sampled)
         ]
 
-    # K&K
-    from rlvr_analysis.data.build_kk import build_kk_split
+    if ws.kk_val_200_file.exists():
+        rows = load_dataset_rows(ws.kk_val_200_file)
+        if ws.kk_test_full_file.exists():
+            held_out = [
+                row
+                for row in load_dataset_rows(ws.kk_test_full_file)
+                if row.extra_info.difficulty == _HELD_OUT_DIFFICULTY
+            ]
+            rows.extend(held_out[:KK_AUDIT_HELD_OUT_COUNT])
+        return [EvalQuestion.from_dataset_row(row) for row in rows]
 
-    df, _ = build_kk_split(
-        counts_by_n={3: 50, 4: 50, 5: 25, 6: 25, 7: 50},
-        seed=9000,
-        template="no_template",
-        use_one_shot_n2=False,
-        split="val",
-    )
-    return [
-        {
-            "prompt_id": row["extra_info"]["prompt_id"],
-            "question": row["extra_info"]["question"],
-            "difficulty": row["extra_info"]["difficulty"],
-            "ground_truth": row["reward_model"]["ground_truth"],
-        }
-        for _, row in df.iterrows()
-    ]
+    from datasets import load_dataset
+
+    from rlvr_analysis.data.build_kk import format_hf_kk_rows, sample_hf_kk_by_n
+
+    try:
+        test_ds = load_dataset(HF_KK_REPO, HF_TEST_SPLIT)
+        recs = sample_hf_kk_by_n(test_ds, counts_by_n=KK_AUDIT_COUNTS_BY_N, seed=KK_AUDIT_SEED)
+        df = format_hf_kk_rows(
+            recs,
+            template=PromptTemplate.NO_TEMPLATE,
+            use_one_shot_n2=False,
+            split=DataSplit.AUDIT,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load official K&K dataset '{HF_KK_REPO}' for step0_audit "
+            f"(refusing to silently fall back to synthetic puzzles). "
+            f"Run `make data` first or verify HF Hub connectivity/token."
+        ) from exc
+    return [EvalQuestion.from_dataset_row(row) for row in dataset_rows_from_frame(df)]
 
 
-@hydra.main(version_base=None, config_path="../../configs", config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
+    EnvSettings().apply_runtime_env(create_cache_dirs=True)
     from vllm import LLM, SamplingParams
 
-    out_dir = Path(cfg.runs_root) / "step0_audit"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    ws = WorkspacePaths.from_config(cfg)
+    ws.step0_audit_dir.mkdir(parents=True, exist_ok=True)
+    max_resp_tokens = int(cfg.model.max_response_tokens)
 
     llm = LLM(
         model=str(cfg.model.hf_path),
         dtype=str(cfg.model.dtype),
-        gpu_memory_utilization=0.85,
-        max_model_len=int(cfg.model.max_prompt_tokens) + int(cfg.model.max_response_tokens),
+        gpu_memory_utilization=_VLLM_GPU_MEMORY_UTILIZATION,
+        max_model_len=int(cfg.model.max_prompt_tokens) + max_resp_tokens,
     )
 
-    sp_p1 = SamplingParams(
-        n=1,
-        temperature=0.6,
-        top_p=0.95,
-        max_tokens=int(cfg.model.max_response_tokens),
-    )
-    sp_p8 = SamplingParams(
-        n=8,
-        temperature=1.0,
-        top_p=1.0,
-        max_tokens=int(cfg.model.max_response_tokens),
-    )
+    summary_rows: list[AuditVariantSummary] = []
+    manual_md = [f"# Gate 1 Manual Verifier Audit ({_MANUAL_CHECK_ROLLOUTS} Rollouts / Task)\n"]
 
-    summary_rows: list[dict] = []
-    manual_md = ["# Gate 1 Manual Verifier Audit (15 Rollouts / Task)\n"]
+    for task in (TaskName.MATH, TaskName.KK):
+        items = _load_eval_questions(task, ws)
+        variants: list[tuple[PromptTemplate, bool]] = [(tpl, False) for tpl in VALID_TEMPLATES]
+        if task is TaskName.KK:
+            variants.extend(
+                [(tpl, True) for tpl in (PromptTemplate.NO_TEMPLATE, PromptTemplate.QWEN_MATH)]
+            )
 
-    for task in ("math", "kk"):
-        items = _load_eval_questions(task)
-        variants = [(tpl, False) for tpl in VALID_TEMPLATES]
-        if task == "kk":
-            variants.extend([(tpl, True) for tpl in ("no_template", "qwen_math")])
-
-        best_variant = None
-        best_rollouts: list[dict] = []
+        best_variant: AuditVariantSummary | None = None
+        best_rollouts: list[AuditRollout] = []
 
         for template, one_shot in variants:
+            stop_strs, include_stop = stop_strings_for_template(template)
+            sp_p1 = SamplingParams(
+                n=1,
+                temperature=0.6,
+                top_p=0.95,
+                max_tokens=max_resp_tokens,
+                stop=stop_strs,
+                include_stop_str_in_output=include_stop,
+            )
+            sp_pk = SamplingParams(
+                n=_PASS_K,
+                temperature=1.0,
+                top_p=1.0,
+                max_tokens=max_resp_tokens,
+                stop=stop_strs,
+                include_stop_str_in_output=include_stop,
+            )
             prompts = [
-                render_prompt(
-                    it["question"], task=task, template=template, use_one_shot_n2=one_shot
-                )
+                render_prompt(it.question, task=task, template=template, use_one_shot_n2=one_shot)
                 for it in items
             ]
             out_p1 = llm.generate(prompts, sp_p1)
-            out_p8 = llm.generate(prompts, sp_p8)
+            out_pk = llm.generate(prompts, sp_pk)
 
-            p1_scores, parse_fails, lens, p8_scores = [], [], [], []
-            logged: list[dict] = []
-            for item, o1, o8 in zip(items, out_p1, out_p8, strict=True):
+            p1_core: list[float] = []
+            parse_fails_core: list[float] = []
+            lens_core: list[int] = []
+            pk_core: list[float] = []
+            bucket_p1: dict[str, list[float]] = defaultdict(list)
+            bucket_pk: dict[str, list[float]] = defaultdict(list)
+            logged: list[AuditRollout] = []
+            for item, o1, o_k in zip(items, out_p1, out_pk, strict=True):
                 cand1 = o1.outputs[0]
-                res1 = compute_score(task, cand1.text, item["ground_truth"])
-                p1_scores.append(res1["score"])
-                parse_fails.append(0.0 if res1["parse_ok"] else 1.0)
-                lens.append(len(cand1.token_ids))
-
-                c8 = sum(
+                res1 = verify_completion(task.value, cand1.text, item.ground_truth)
+                n_correct = sum(
                     1
-                    for cand in o8.outputs
-                    if compute_score(task, cand.text, item["ground_truth"])["score"] >= 0.5
+                    for cand in o_k.outputs
+                    if verify_completion(task.value, cand.text, item.ground_truth).passed
                 )
-                p8_scores.append(pass_at_k(len(o8.outputs), c8, 8))
+                pk_val = pass_at_k(len(o_k.outputs), n_correct, _PASS_K)
+                tok_len = len(cand1.token_ids)
+                bucket_p1[item.difficulty].append(res1.score)
+                bucket_pk[item.difficulty].append(pk_val)
+
+                if item.difficulty != _HELD_OUT_DIFFICULTY:
+                    p1_core.append(res1.score)
+                    parse_fails_core.append(0.0 if res1.parse_ok else 1.0)
+                    lens_core.append(tok_len)
+                    pk_core.append(pk_val)
+
                 logged.append(
-                    {
-                        "prompt_id": item["prompt_id"],
-                        "difficulty": item["difficulty"],
-                        "ground_truth": item["ground_truth"],
-                        "completion": cand1.text,
-                        "score": res1["score"],
-                        "parse_ok": bool(res1["parse_ok"]),
-                        "len": len(cand1.token_ids),
-                        "failure_mode": tag_failure_mode(
+                    AuditRollout(
+                        prompt_id=item.prompt_id,
+                        difficulty=item.difficulty,
+                        ground_truth=item.ground_truth,
+                        completion=cand1.text,
+                        score=res1.score,
+                        parse_ok=res1.parse_ok,
+                        completion_len=tok_len,
+                        failure_mode=tag_failure_mode(
                             cand1.text,
-                            res1["score"],
+                            res1.score,
                             stop_reason=str(cand1.finish_reason),
-                            completion_len=len(cand1.token_ids),
-                            max_tokens=int(cfg.model.max_response_tokens),
+                            completion_len=tok_len,
+                            max_tokens=max_resp_tokens,
                         ),
-                    }
+                    )
                 )
 
-            row = {
-                "task": task,
-                "template": template,
-                "one_shot_n2": one_shot,
-                "pass@1": round(sum(p1_scores) / len(p1_scores), 4),
-                "pass@8": round(sum(p8_scores) / len(p8_scores), 4),
-                "parse_fail_rate": round(sum(parse_fails) / len(parse_fails), 4),
-                "avg_len": round(sum(lens) / len(lens), 1),
-            }
+            row = AuditVariantSummary(
+                task=task.value,
+                template=template.value,
+                one_shot_n2=one_shot,
+                pass_at_1=_mean(p1_core),
+                pass_at_8=_mean(pk_core),
+                parse_fail_rate=_mean(parse_fails_core),
+                avg_len=_mean(lens_core),
+                pass_at_1_by_bucket=_bucket_means(bucket_p1),
+                pass_at_8_by_bucket=_bucket_means(bucket_pk),
+            )
             summary_rows.append(row)
-            print(f"[step0_audit] {row}")
+            logger.info("Variant summary: %s", row.to_row())
 
-            if row["parse_fail_rate"] < 0.15 and (
-                best_variant is None or row["pass@8"] > best_variant["pass@8"]
+            if row.parse_fail_rate < _MAX_PARSE_FAIL_RATE and (
+                best_variant is None or row.pass_at_8 > best_variant.pass_at_8
             ):
                 best_variant = row
                 best_rollouts = logged
 
-        manual_md.append(f"\n## Task: `{task}` (Best eligible: {best_variant})\n")
-        for sample in best_rollouts[:15]:
+        best_desc = best_variant.to_row() if best_variant is not None else None
+        manual_md.append(f"\n## Task: `{task}` (Best eligible: {best_desc})\n")
+        for sample in best_rollouts[:_MANUAL_CHECK_ROLLOUTS]:
             manual_md.append(
-                f"### {sample['prompt_id']} ({sample['difficulty']}) | "
-                f"score={sample['score']} | parse_ok={sample['parse_ok']} | mode={sample['failure_mode']}\n"
-                f"- **Ground truth:** `{sample['ground_truth']}`\n"
-                f"```text\n{sample['completion'][:1200]}\n```\n"
+                f"### {sample.prompt_id} ({sample.difficulty}) | "
+                f"score={sample.score} | parse_ok={sample.parse_ok} | mode={sample.failure_mode}\n"
+                f"- **Ground truth:** `{sample.ground_truth}`\n"
+                f"```text\n{sample.completion[:_MANUAL_CHECK_PREVIEW_CHARS]}\n```\n"
             )
 
-    (out_dir / "summary.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
-    (out_dir / "manual_check.md").write_text("\n".join(manual_md))
-    print(f"[step0_audit] Saved summary & manual check -> {out_dir}")
+    write_json(ws.step0_audit_summary_file, [row.to_row() for row in summary_rows])
+    ws.step0_audit_manual_check_file.write_text("\n".join(manual_md), encoding=TEXT_ENCODING)
+    logger.info("Saved summary & manual check -> %s", ws.step0_audit_dir)
 
 
 if __name__ == "__main__":

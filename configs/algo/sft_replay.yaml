@@ -1,11 +1,12 @@
 # Day-4 & Post 2/3 Maximum-Likelihood SFT Replay on archived RL rollouts (D_t)
 name: sft_replay
 source_run: post1_kk_r32_s1
-mode: last_batch          # last_batch | chrono
-start_step: null          # null -> last archived step for last_batch
+mode: last_window         # last_window (4,096 rollouts) | last_batch (256) | chrono (1..T)
+window_steps: 16          # 16 * 256 = 4,096 unfiltered rollouts (D_485..500 on K&K, D_185..200 on MATH)
+start_step: null          # optional explicit step range override
 end_step: null
-epochs: 3
-batch_size: 32
+epochs: 2                 # used by last_window / last_batch; chrono always runs 1 pass (1 update / RL batch)
+batch_size: 64
 micro_batch_size: 4
 lr: ${lora.default_lr}
 adam_beta1: 0.9

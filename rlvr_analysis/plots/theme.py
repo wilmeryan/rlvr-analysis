@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import matplotlib.pyplot as plt
 
-PALETTE = {
-    "r32": "#1f5a99",  # deep cobalt
-    "r1": "#d95f02",  # warm vermilion
-    "base": "#666666",  # slate gray
-    "sft": "#2a9d8f",  # muted teal
-    "correct": "#2a9d8f",
-    "doom_loop": "#d62828",
-    "max_tokens": "#f4a261",
-    "clean_wrong": "#8d99ae",
+from rlvr_analysis.constants import FailureMode, PlotSeries
+
+PALETTE: dict[str, str] = {
+    PlotSeries.R32: "#1f5a99",  # deep cobalt
+    PlotSeries.R1: "#d95f02",  # warm vermilion
+    PlotSeries.BASE: "#666666",  # slate gray
+    PlotSeries.SFT: "#2a9d8f",  # muted teal
+    FailureMode.CORRECT: "#2a9d8f",
+    FailureMode.DOOM_LOOP: "#d62828",
+    FailureMode.MAX_TOKENS: "#f4a261",
+    FailureMode.CLEAN_WRONG: "#8d99ae",
 }
 
 

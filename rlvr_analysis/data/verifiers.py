@@ -13,13 +13,47 @@ from typing import Any
 
 from math_verify import ExprExtractionConfig, LatexExtractionConfig, parse, verify
 
+from rlvr_analysis.constants import (
+    ANSWER_CLOSE_TAG,
+    ANSWER_OPEN_TAG,
+    BOXED_COMMAND,
+    BOXED_PREFIX,
+    KK_DATA_SOURCE_ALIAS,
+    POST_TURN_MARKERS,
+    KKRole,
+    TaskName,
+)
+from rlvr_analysis.schemas import VerifierResult
+
+_ANSWER_CLOSED_RE = re.compile(
+    rf"{re.escape(ANSWER_OPEN_TAG)}(.*?){re.escape(ANSWER_CLOSE_TAG)}",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_ANSWER_OPEN_RE = re.compile(re.escape(ANSWER_OPEN_TAG), flags=re.IGNORECASE)
+_FINAL_ANSWER_RE = re.compile(
+    r"(?:final\s+answer|conclusion|therefore)\s*[:\-]", flags=re.IGNORECASE
+)
+_GT_ASSIGNMENTS_KEY = "assignments"
+_GT_ROLES_KEY = "roles"
+
+# Official K-and-K/knights-and-knaves + K-and-K/perturbed-knights-and-knaves (Xie et al.) role pairs
+KNOWN_KK_ROLE_PAIRS: tuple[tuple[str, str], ...] = (
+    (KKRole.KNIGHT.value, KKRole.KNAVE.value),
+    ("altruist", "egoist"),
+    ("angel", "devil"),
+    ("hero", "villain"),
+    ("pioneer", "laggard"),
+    ("sage", "fool"),
+    ("saint", "sinner"),
+)
+
 
 def extract_last_boxed(text: str) -> str | None:
     """Extract the content of the last \\boxed{...} block, handling nested braces."""
-    idx = text.rfind("\\boxed{")
+    idx = text.rfind(BOXED_PREFIX)
     if idx == -1:
         return None
-    start = idx + len("\\boxed{")
+    start = idx + len(BOXED_PREFIX)
     depth = 1
     pos = start
     while pos < len(text) and depth > 0:
@@ -34,94 +68,111 @@ def extract_last_boxed(text: str) -> str | None:
     return text[start : pos - 1].strip()
 
 
-def _extract_answer_region(text: str) -> str:
-    """Prefer content inside the last <answer>...</answer> tag if present."""
-    matches = re.findall(r"<answer>(.*?)</answer>", text, flags=re.IGNORECASE | re.DOTALL)
-    if matches:
-        return matches[-1].strip()
-    return text
+def _prepare_answer_regions(solution_str: str) -> tuple[str, str]:
+    """Strip post-turn Base hallucinations and isolate `<answer>...</answer>` if present."""
+    cut = len(solution_str)
+    for marker in POST_TURN_MARKERS:
+        idx = solution_str.find(marker)
+        if idx != -1 and idx < cut:
+            cut = idx
+    clean_str = solution_str[:cut]
+
+    closed = _ANSWER_CLOSED_RE.findall(clean_str)
+    if closed:
+        return clean_str, closed[-1].strip()
+    opened = list(_ANSWER_OPEN_RE.finditer(clean_str))
+    if opened:
+        tail = clean_str[opened[-1].end() :].strip()
+        if tail:
+            return clean_str, tail
+    return clean_str, clean_str
 
 
-def verify_math(solution_str: str, ground_truth: str) -> dict[str, Any]:
+def verify_math(solution_str: str, ground_truth: str) -> VerifierResult:
     """Verify a MATH completion with HuggingFace `math-verify` symbolic equivalence."""
-    region = _extract_answer_region(solution_str)
+    _clean_str, region = _prepare_answer_regions(solution_str)
     boxed = extract_last_boxed(region)
-    if boxed is None and region != solution_str:
-        boxed = extract_last_boxed(solution_str)
 
-    parse_ok = boxed is not None and len(boxed) > 0
-    if not parse_ok:
-        return {"score": 0.0, "parse_ok": False, "extracted": None}
+    if not boxed:
+        return VerifierResult(score=0.0, parse_ok=False)
 
     try:
         gold_str = str(ground_truth).strip()
-        if not gold_str.startswith("$") and "\\boxed" not in gold_str:
-            gold_wrapped = f"${gold_str}$"
-        else:
-            gold_wrapped = gold_str
-        pred_wrapped = f"${boxed}$"
-
+        gold_wrapped = (
+            f"${gold_str}$"
+            if (not gold_str.startswith("$") and BOXED_COMMAND not in gold_str)
+            else gold_str
+        )
         configs = [LatexExtractionConfig(), ExprExtractionConfig()]
-        gold_parsed = parse(gold_wrapped, extraction_config=configs)
-        pred_parsed = parse(pred_wrapped, extraction_config=configs)
-        is_correct = bool(verify(gold_parsed, pred_parsed))
+        is_correct = bool(
+            verify(
+                parse(gold_wrapped, extraction_config=configs),
+                parse(f"${boxed}$", extraction_config=configs),
+            )
+        )
     except Exception:
         is_correct = boxed.strip() == str(ground_truth).strip()
 
-    return {"score": 1.0 if is_correct else 0.0, "parse_ok": True, "extracted": boxed}
+    return VerifierResult(score=float(is_correct), parse_ok=True, extracted=boxed)
 
 
-def _parse_kk_assignments(text: str, names: list[str]) -> dict[str, str]:
-    """Extract the last explicit knight/knave assignment for each character name."""
-    extracted: dict[str, str] = {}
-    for name in names:
-        escaped = re.escape(name)
-        # Matches patterns like:
-        # "Alice is a knight", "Alice: knave", "Alice - knight", "**Alice** is a **knave**"
-        pattern = re.compile(
-            rf"(?:\*\*|\b){escaped}(?:\*\*|\b)\s*"
-            rf"(?:is\s+(?:a\s+)?|must\s+be\s+(?:a\s+)?|[:=\-–—]\s*(?:a\s+)?)"
-            rf"(?:\*\*)?(knight|knave)(?:\*\*)?\b",
-            flags=re.IGNORECASE,
-        )
-        matches = list(pattern.finditer(text))
-        if matches:
-            extracted[name] = matches[-1].group(1).lower()
-    return extracted
-
-
-def verify_kk(solution_str: str, ground_truth: str | dict[str, str]) -> dict[str, Any]:
-    """Verify a Knights & Knaves completion against the unique SAT truth table.
-
-    Reward is 1.0 iff EVERY character in `ground_truth` is parsed and matches exactly.
-    """
-    if isinstance(ground_truth, str):
-        gt_map: dict[str, str] = json.loads(ground_truth)
+def verify_kk(solution_str: str, ground_truth: str | dict[str, Any]) -> VerifierResult:
+    """Verify a Knights & Knaves (or perturbed K&K) completion against the unique SAT truth table."""
+    raw_gt: dict[str, Any] = (
+        json.loads(ground_truth) if isinstance(ground_truth, str) else dict(ground_truth)
+    )
+    explicit_roles: list[str] | None = None
+    if isinstance(raw_gt.get(_GT_ASSIGNMENTS_KEY), dict):
+        gt_map: dict[str, str] = dict(raw_gt[_GT_ASSIGNMENTS_KEY])
+        if isinstance(raw_gt.get(_GT_ROLES_KEY), list):
+            explicit_roles = [str(r) for r in raw_gt[_GT_ROLES_KEY]]
     else:
-        gt_map = dict(ground_truth)
+        gt_map = {str(k): str(v) for k, v in raw_gt.items()}
 
     gt_norm = {k: v.strip().lower() for k, v in gt_map.items()}
     names = list(gt_norm.keys())
 
-    # Search priority: <answer>...</answer> -> last \boxed{...} -> tail after "Final Answer" -> full text
-    region = _extract_answer_region(solution_str)
+    roles = {v for v in gt_norm.values() if v}
+    if explicit_roles:
+        roles.update(r.strip().lower() for r in explicit_roles if r.strip())
+    for r_true, r_false in KNOWN_KK_ROLE_PAIRS:
+        if r_true in roles or r_false in roles:
+            roles.add(r_true)
+            roles.add(r_false)
+    valid_roles = tuple(sorted(roles or {r.value for r in KKRole}, key=len, reverse=True))
+    role_alt = "|".join(re.escape(r) for r in valid_roles)
+
+    def _parse_assignments(text: str) -> dict[str, str]:
+        extracted: dict[str, str] = {}
+        for name in names:
+            pattern = re.compile(
+                rf"\b{re.escape(name)}\b(?:\*\*)?\s*"
+                rf"(?:is\s+(?:a\s+|an\s+|the\s+)?|must\s+be\s+(?:a\s+|an\s+)?|"
+                rf"(?:->|→|[:=\-–—])\s*(?:\*\*)?\s*(?:a\s+|an\s+)?)"
+                rf"(?:\*\*)?\s*\b({role_alt})\b",
+                flags=re.IGNORECASE,
+            )
+            matches = list(pattern.finditer(text))
+            if matches:
+                extracted[name] = matches[-1].group(1).lower()
+        return extracted
+
+    clean_str, region = _prepare_answer_regions(solution_str)
     boxed = extract_last_boxed(region)
     candidates: list[str] = []
-    if region != solution_str:
+    if region != clean_str:
         candidates.append(region)
     if boxed:
         candidates.append(boxed)
 
-    final_ans_match = list(
-        re.finditer(r"(?:final\s+answer|conclusion|therefore)\s*[:\-]", region, flags=re.IGNORECASE)
-    )
+    final_ans_match = list(_FINAL_ANSWER_RE.finditer(region))
     if final_ans_match:
         candidates.append(region[final_ans_match[-1].start() :])
     candidates.append(region)
 
     parsed: dict[str, str] = {}
     for cand in candidates:
-        cand_parsed = _parse_kk_assignments(cand, names)
+        cand_parsed = _parse_assignments(cand)
         if len(cand_parsed) == len(names):
             parsed = cand_parsed
             break
@@ -130,7 +181,19 @@ def verify_kk(solution_str: str, ground_truth: str | dict[str, str]) -> dict[str
 
     parse_ok = len(parsed) == len(names)
     is_correct = parse_ok and all(parsed[name] == gt_norm[name] for name in names)
-    return {"score": 1.0 if is_correct else 0.0, "parse_ok": parse_ok, "extracted": parsed}
+    return VerifierResult(score=float(is_correct), parse_ok=parse_ok, extracted=parsed)
+
+
+def verify_completion(data_source: str, solution_str: str, ground_truth: Any) -> VerifierResult:
+    """Dispatch to the MATH or K&K verifier by `data_source` and return the typed result."""
+    source = str(data_source).lower()
+    if TaskName.MATH.value in source:
+        return verify_math(solution_str, str(ground_truth))
+    if TaskName.KK.value in source or KK_DATA_SOURCE_ALIAS in source:
+        return verify_kk(solution_str, ground_truth)
+    raise ValueError(
+        f"Unsupported data_source '{data_source}'. Expected '{TaskName.MATH}' or '{TaskName.KK}'."
+    )
 
 
 def compute_score(
@@ -140,15 +203,5 @@ def compute_score(
     extra_info: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """verl-compatible custom_reward_function returning pure binary 0/1 score + parse_ok."""
-    source = data_source.lower()
-    if "math" in source:
-        res = verify_math(solution_str, str(ground_truth))
-    elif "kk" in source or "knights" in source:
-        res = verify_kk(solution_str, ground_truth)
-    else:
-        raise ValueError(f"Unsupported data_source '{data_source}'. Expected 'math' or 'kk'.")
-
-    return {
-        "score": float(res["score"]),
-        "parse_ok": 1.0 if res["parse_ok"] else 0.0,
-    }
+    res = verify_completion(data_source, solution_str, ground_truth)
+    return {"score": float(res.score), "parse_ok": 1.0 if res.parse_ok else 0.0}

@@ -1,0 +1,373 @@
+"""End-to-end CPU runs of the torch entrypoints (`init_lora`, `run_sft_replay`) on a tiny model.
+
+Skipped automatically when the `gpu` extra (torch / transformers / peft) is not installed. Run on
+any machine without a GPU via:
+
+    make test-train-cpu
+
+Everything is built offline: a randomly initialised 2-layer Qwen3-architecture model and a
+word-level tokenizer carrying the real ChatML special tokens.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from omegaconf import DictConfig
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+pytest.importorskip("peft")
+tokenizers = pytest.importorskip("tokenizers")
+
+from rlvr_analysis.config import AdapterPaths, RunPaths  # noqa: E402
+from rlvr_analysis.constants import EnvVar  # noqa: E402
+from rlvr_analysis.data.templates import render_prompt  # noqa: E402
+from rlvr_analysis.io_utils import read_json, read_jsonl, write_jsonl  # noqa: E402
+from rlvr_analysis.schemas import AdapterConfig  # noqa: E402
+from rlvr_analysis.train import init_lora, run_sft_replay  # noqa: E402
+from rlvr_analysis.train.run_sft_replay import strip_chatml_special_tokens  # noqa: E402
+from rlvr_analysis.train.telemetry import load_safetensors_as_fp32  # noqa: E402
+
+ComposeFn = Callable[..., DictConfig]
+
+EXPECTED_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+N_LAYERS = 2
+RANK = 4
+QUESTIONS = [f"You meet 2 inhabitants: P{i}, and Q{i}. Who is a knight?" for i in range(4)]
+COMPLETIONS = ["Final Answer: Alice is a knight. Bob is a knave.", "I am not sure about this one."]
+
+
+def _safetensors_dtypes(path: Path) -> set[str]:
+    with path.open("rb") as fh:
+        header_len = int.from_bytes(fh.read(8), "little")
+        header = json.loads(fh.read(header_len))
+    return {meta["dtype"] for name, meta in header.items() if name != "__metadata__"}
+
+
+@pytest.fixture
+def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolated cwd so relative `runs/`, `artifacts/` and `.env` never touch the repo."""
+    for var in (EnvVar.HF_HOME, EnvVar.TORCH_HOME, EnvVar.WANDB_DIR, EnvVar.RAY_TMPDIR):
+        monkeypatch.delenv(var.value, raising=False)
+    monkeypatch.delenv("CACHE_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def tiny_model_dir(workdir: Path) -> Path:
+    """A local, randomly initialised Qwen3-architecture checkpoint + ChatML-aware tokenizer."""
+    whitespace = tokenizers.pre_tokenizers.Whitespace
+    texts = [
+        *(render_prompt(q, task="kk", template="qwen_math") for q in QUESTIONS),
+        *COMPLETIONS,
+    ]
+    special = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "[UNK]"]
+    words = sorted({w for text in texts for w, _ in whitespace().pre_tokenize_str(text)})
+    vocab = {
+        tok: idx for idx, tok in enumerate([*special, *(w for w in words if w not in special)])
+    }
+    raw = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    raw.pre_tokenizer = whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=raw,
+        eos_token="<|endoftext|>",
+        unk_token="[UNK]",
+        additional_special_tokens=["<|im_start|>", "<|im_end|>"],
+    )
+
+    torch.manual_seed(0)
+    config = transformers.AutoConfig.for_model(
+        "qwen3",
+        vocab_size=len(vocab),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=N_LAYERS,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        eos_token_id=vocab["<|endoftext|>"],
+    )
+    model_dir = workdir / "tiny_qwen3"
+    transformers.AutoModelForCausalLM.from_config(config).save_pretrained(model_dir)
+    tokenizer.save_pretrained(model_dir)
+    return model_dir
+
+
+@pytest.fixture
+def run_entrypoint(compose_cfg: ComposeFn, tiny_model_dir: Path) -> Callable[..., DictConfig]:
+    """Compose a Hydra config pointed at the tiny model and call an entrypoint's undecorated main."""
+
+    def _run(module: object, *overrides: str) -> DictConfig:
+        cfg = compose_cfg(
+            f"model.hf_path={tiny_model_dir}",
+            f"lora.rank={RANK}",
+            "logging.use_wandb=false",
+            *overrides,
+        )
+        module.main.__wrapped__(cfg)  # ty: ignore[missing-attribute]
+        return cfg
+
+    return _run
+
+
+@pytest.fixture
+def init_adapter_dir(run_entrypoint: Callable[..., DictConfig]) -> Path:
+    cfg = run_entrypoint(init_lora)
+    return Path(cfg.lora.init_adapter_dir)
+
+
+def _write_source_rollouts(run_name: str, n_steps: int = 3) -> None:
+    """Archive verl-style training rollouts (special tokens stripped, as verl dumps them)."""
+    rollouts_dir = RunPaths(root=Path("runs") / run_name).rollouts_train_dir
+    for step in range(1, n_steps + 1):
+        rows = [
+            {
+                "input": strip_chatml_special_tokens(
+                    render_prompt(question, task="kk", template="qwen_math")
+                ),
+                "output": completion + "<|im_end|>",
+                "score": float(idx == 0),
+            }
+            for question in QUESTIONS
+            for idx, completion in enumerate(COMPLETIONS)
+        ]
+        write_jsonl(rollouts_dir / f"{step}.jsonl", rows)
+
+
+def _lora_tensors(adapter_dir: Path) -> dict[str, np.ndarray]:
+    return load_safetensors_as_fp32(AdapterPaths(root=adapter_dir).weights_file)
+
+
+# ---------------------------------------------------------------------------
+# init_lora: the Step-0 A_0 contract
+# ---------------------------------------------------------------------------
+def test_init_lora_writes_a_valid_step0_adapter(init_adapter_dir: Path) -> None:
+    adapter = AdapterPaths(root=init_adapter_dir)
+    assert adapter.is_complete()
+
+    saved = AdapterConfig.model_validate(read_json(adapter.config_file))
+    assert saved.r == RANK
+    assert saved.lora_alpha == 32
+    assert sorted(saved.target_modules) == sorted(EXPECTED_TARGETS)
+    assert read_json(adapter.init_meta_file) == {
+        "model": str(Path("tiny_qwen3").resolve()),
+        "rank": RANK,
+        "alpha": 32,
+        "init_seed": 42,
+        "target_modules": EXPECTED_TARGETS,
+    }
+
+    tensors = _lora_tensors(init_adapter_dir)
+    a_keys = [k for k in tensors if ".lora_A." in k]
+    b_keys = [k for k in tensors if ".lora_B." in k]
+    # One (A, B) pair per target module per layer, and nothing else (no lm_head / embeddings)
+    assert len(a_keys) == len(b_keys) == len(EXPECTED_TARGETS) * N_LAYERS
+    assert len(tensors) == len(a_keys) + len(b_keys)
+    assert not any("lm_head" in k or "embed_tokens" in k for k in tensors)
+    for key in a_keys:
+        assert tensors[key].shape[0] == RANK
+        assert np.abs(tensors[key]).sum() > 0  # A_0 is random...
+    for key in b_keys:
+        assert tensors[key].shape[1] == RANK
+        assert not tensors[key].any()  # ...and B_0 = 0, so the adapter starts as a no-op
+    assert _safetensors_dtypes(adapter.weights_file) == {"BF16"}
+
+
+def test_init_lora_is_deterministic_and_never_overwrites(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    weights = AdapterPaths(root=init_adapter_dir).weights_file
+    original = weights.read_bytes()
+
+    # Same init_seed into a fresh directory -> bit-identical A_0 (what cross-seed runs rely on)
+    again = run_entrypoint(init_lora, "lora.init_adapter_dir=artifacts/init_adapters/again")
+    assert (
+        AdapterPaths(root=Path(again.lora.init_adapter_dir)).weights_file.read_bytes() == original
+    )
+    # A different init_seed gives a different A_0
+    other = run_entrypoint(init_lora, "lora.init_seed=7")
+    assert Path(other.lora.init_adapter_dir) != init_adapter_dir
+    assert (
+        AdapterPaths(root=Path(other.lora.init_adapter_dir)).weights_file.read_bytes() != original
+    )
+
+    # Re-running against an existing adapter is a no-op, even with a different seed requested
+    weights_mtime = weights.stat().st_mtime_ns
+    run_entrypoint(init_lora, "lora.init_seed=7", f"lora.init_adapter_dir={init_adapter_dir}")
+    assert weights.read_bytes() == original
+    assert weights.stat().st_mtime_ns == weights_mtime
+
+
+def test_init_lora_refuses_forbidden_targets(run_entrypoint: Callable[..., DictConfig]) -> None:
+    with pytest.raises(ValueError, match="must exclude"):
+        run_entrypoint(init_lora, "lora.target_modules=[q_proj,lm_head]")
+    assert not Path("artifacts").exists()
+
+
+# ---------------------------------------------------------------------------
+# run_sft_replay: MLE replay over archived rollouts
+# ---------------------------------------------------------------------------
+SFT_OVERRIDES = (
+    "algo=sft_replay",
+    "algo.source_run=src_run",
+    "algo.lr=0.02",
+    "algo.batch_size=4",
+    "algo.micro_batch_size=2",
+    "algo.max_seq_len=128",
+)
+
+
+def test_sft_replay_last_window_trains_and_writes_all_artifacts(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    _write_source_rollouts("src_run")
+    cfg = run_entrypoint(
+        run_sft_replay,
+        *SFT_OVERRIDES,
+        "algo.mode=last_window",
+        "algo.window_steps=2",
+        "algo.epochs=5",
+        "exp_name=sft_window",
+    )
+    paths = RunPaths.from_config(cfg)
+
+    assert paths.done_file.read_text() == "ok\n"
+    assert paths.config_resolved_file.exists()
+    # step_0 is a byte-for-byte copy of the offline A_0
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        assert (paths.step0_dir / name).read_bytes() == (init_adapter_dir / name).read_bytes()
+
+    # 2 step files * 8 rollouts = 16 records -> 4 macro-batches of 4, for 5 epochs
+    metrics = read_jsonl(paths.metrics_file)
+    assert [m["step"] for m in metrics] == list(range(1, 21))
+    assert [m["epoch"] for m in metrics] == [e for e in range(5) for _ in range(4)]
+    assert all(list(m) == ["step", "n_rollouts", "sft_loss", "grad_norm", "epoch"] for m in metrics)
+    assert all(m["n_rollouts"] == 4 for m in metrics)
+    losses = [m["sft_loss"] for m in metrics]
+    assert all(np.isfinite(losses))
+    assert all(np.isfinite([m["grad_norm"] for m in metrics]))
+    assert all(m["grad_norm"] > 0 for m in metrics)  # gradients reach the LoRA weights
+    # The adapter actually learns the replayed completions: loss falls every epoch, starting
+    # from ~ln(vocab) (a randomly initialised model is uniform over its vocabulary)
+    epoch_losses = [float(np.mean(losses[i : i + 4])) for i in range(0, 20, 4)]
+    assert epoch_losses == sorted(epoch_losses, reverse=True)
+    assert epoch_losses[-1] < epoch_losses[0] - 0.05
+
+    final = AdapterPaths(root=paths.final_ckpt_dir)
+    assert final.is_complete()
+    saved = AdapterConfig.model_validate(read_json(final.config_file))
+    assert (saved.r, saved.lora_alpha) == (RANK, 32)
+    assert sorted(saved.target_modules) == sorted(EXPECTED_TARGETS)
+    trained, initial = _lora_tensors(paths.final_ckpt_dir), _lora_tensors(init_adapter_dir)
+    assert trained.keys() == initial.keys()
+    assert not any("lm_head" in k or "embed_tokens" in k for k in trained)
+    b_keys = [k for k in trained if ".lora_B." in k]
+    assert all(trained[k].any() for k in b_keys)  # every B moved away from zero
+    assert any(not np.array_equal(trained[k], initial[k]) for k in trained if ".lora_A." in k)
+
+    # LoRA geometry telemetry for the final checkpoint, one row per (layer, module)
+    stats = read_jsonl(paths.lora_stats_file)
+    assert len(stats) == len(EXPECTED_TARGETS) * N_LAYERS
+    assert {s["step"] for s in stats} == {20}
+    assert {s["module"] for s in stats} == set(EXPECTED_TARGETS)
+    assert {s["layer"] for s in stats} == set(range(N_LAYERS))
+    assert all(s["rank"] == RANK and s["alpha"] == 32.0 for s in stats)
+    assert all(s["norm_B"] > 0 and s["norm_BA"] > 0 for s in stats)
+    assert all(0.0 <= s["subspace_overlap_A0"] <= 1.0 for s in stats)
+
+
+def test_sft_replay_chrono_does_one_update_per_rl_step_and_saves_milestones(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    _write_source_rollouts("src_run", n_steps=3)
+    cfg = run_entrypoint(
+        run_sft_replay,
+        *SFT_OVERRIDES,
+        "algo.mode=chrono",
+        "task.milestone_steps=[0,2,3]",
+        "exp_name=sft_chrono",
+    )
+    paths = RunPaths.from_config(cfg)
+
+    metrics = read_jsonl(paths.metrics_file)
+    assert [m["step"] for m in metrics] == [1, 2, 3]  # strictly one update per archived RL batch
+    assert all(m["n_rollouts"] == 8 for m in metrics)
+    assert all("epoch" not in m for m in metrics)
+
+    assert AdapterPaths(root=paths.step_ckpt_dir(2)).is_complete()
+    assert AdapterPaths(root=paths.step_ckpt_dir(3)).is_complete()
+    assert not paths.step_ckpt_dir(1).exists()
+    assert AdapterPaths(root=paths.final_ckpt_dir).is_complete()
+    assert sorted({s["step"] for s in read_jsonl(paths.lora_stats_file)}) == [2, 3]
+    # The final adapter is the step-3 milestone; step 2 is an earlier, different state
+    step2, step3, final = (
+        _lora_tensors(d)
+        for d in (paths.step_ckpt_dir(2), paths.step_ckpt_dir(3), paths.final_ckpt_dir)
+    )
+    assert all(np.array_equal(step3[k], final[k]) for k in final)
+    assert any(not np.array_equal(step2[k], step3[k]) for k in final)
+    assert paths.done_file.exists()
+
+
+def test_sft_replay_positive_only_filter_and_prompt_restoration(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    _write_source_rollouts("src_run", n_steps=1)
+    train_file = Path("data/processed/train.parquet")
+    train_file.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [{"prompt_text": render_prompt(q, task="kk", template="qwen_math")} for q in QUESTIONS]
+    ).to_parquet(train_file, index=False)
+
+    cfg = run_entrypoint(
+        run_sft_replay,
+        *SFT_OVERRIDES,
+        "algo.mode=last_batch",
+        "algo.epochs=1",
+        "algo.filter_positive_only=true",
+        f"task.train_file={train_file}",
+        "exp_name=sft_positive",
+    )
+    metrics = read_jsonl(RunPaths.from_config(cfg).metrics_file)
+    # 8 archived rollouts, 4 of them correct -> a single macro-batch of 4
+    assert [(m["step"], m["n_rollouts"]) for m in metrics] == [(1, 4)]
+
+
+def test_sft_replay_fails_loudly_without_source_rollouts(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    with pytest.raises(FileNotFoundError, match="No rollout JSONL files"):
+        run_entrypoint(run_sft_replay, *SFT_OVERRIDES, "exp_name=sft_missing")
+    assert not RunPaths(root=Path("runs") / "sft_missing").done_file.exists()
+
+
+def test_sft_replay_rerun_clears_stale_lora_stats_and_done(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    _write_source_rollouts("src_run", n_steps=1)
+    paths = RunPaths(root=Path("runs") / "sft_rerun")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    # Seed stale lora_stats.jsonl at step=2 (the exact step this 1-epoch rerun will finish at)
+    write_jsonl(
+        paths.lora_stats_file, [{"step": 2, "layer": 0, "module": "q_proj", "norm_B": 999.0}]
+    )
+    paths.done_file.write_text("stale\n")
+
+    run_entrypoint(
+        run_sft_replay,
+        *SFT_OVERRIDES,
+        "algo.mode=last_batch",
+        "algo.epochs=1",
+        "exp_name=sft_rerun",
+    )
+    stats = read_jsonl(paths.lora_stats_file)
+    assert len(stats) == len(EXPECTED_TARGETS) * N_LAYERS
+    assert all(s["norm_B"] < 999.0 for s in stats)
+    assert paths.done_file.read_text() == "ok\n"

@@ -1,86 +1,149 @@
-"""Prompt templates for Step-0 template audit and locked training/eval builds.
-
-Supports:
-- `no_template`: Plain Question/Answer completion (minimal prior disruption on Base models).
-- `qwen_math`: Standard Qwen chat-style math/logic prompt.
-- `r1_think`: DeepSeek-R1-Zero <think>...</think><answer>...</answer> prompt.
-"""
+"""Prompt templates and stop-string specs for Base-model RLVR training and evaluation."""
 
 from __future__ import annotations
 
-VALID_TEMPLATES = ("no_template", "qwen_math", "r1_think")
+from rlvr_analysis.constants import (
+    ANSWER_CLOSE_TAG,
+    BOXED_PREFIX,
+    ENDOFTEXT_TOKEN,
+    IM_END_TOKEN,
+    IM_START_TOKEN,
+    NO_TEMPLATE_QUESTION_STOP,
+    THINK_OPEN_TAG,
+    ChatRole,
+    PromptTemplate,
+    TaskName,
+)
+from rlvr_analysis.schemas import ChatMessage
 
-MATH_INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
+VALID_TEMPLATES: tuple[PromptTemplate, ...] = tuple(PromptTemplate)
+
+MATH_INSTRUCTION = f"Please reason step by step, and put your final answer within {BOXED_PREFIX}}}."
 
 KK_INSTRUCTION = (
-    "A very special island is inhabited only by knights and knaves. "
-    "Knights always tell the truth, and knaves always lie. "
-    "Reason step by step, and give your final answer by stating for every person "
-    "whether they are a knight or a knave (e.g., `Alice is a knight. Bob is a knave.`)."
+    "Solve the logic puzzle carefully. Reason step by step, and conclude by stating "
+    "the exact role of every person mentioned in the puzzle "
+    "(for example: Final Answer: Alice is a knight. Bob is a knave.)."
 )
 
-# Disjoint n=2 format example (names Zoe, Liam are excluded from the n=3..7 generator pool)
+# Disjoint n=2 format example (names Zoe, Bram are absent from K-and-K and NAME_POOL)
 KK_ONE_SHOT_N2 = (
     "Example:\n"
-    "You meet 2 inhabitants: Zoe and Liam.\n"
-    '- Zoe said: "Liam is a knave."\n'
-    '- Liam said: "Zoe and Liam are of the same type."\n'
+    "A very special island is inhabited only by knights and knaves. "
+    "Knights always tell the truth, and knaves always lie. "
+    "You meet 2 inhabitants: Zoe, and Bram. "
+    'Zoe remarked, "Bram is a knave". '
+    'Bram stated, "Zoe and Bram are both knights or both knaves". '
+    "So who is a knight and who is a knave?\n"
     "Solution:\n"
-    "If Liam were a knight, his statement would be true, so Zoe would also be a knight. "
-    "Then Zoe's statement that Liam is a knave would be false, contradiction. "
-    "Therefore Liam is a knave. Then Zoe's statement is true, so Zoe is a knight. "
-    "Check Liam: Zoe (knight) and Liam (knave) are not the same type, so Liam's statement is false, consistent.\n"
-    "Final Answer: Zoe is a knight. Liam is a knave.\n\n"
+    "Suppose Bram is a knight. Then his statement is true, so Zoe and Bram have the same role, "
+    "meaning Zoe is also a knight. But Zoe said Bram is a knave, which would be false—a contradiction. "
+    "Therefore Bram is a knave. Since Bram lies, Zoe and Bram have different roles, so Zoe is a knight. "
+    "Zoe's statement that Bram is a knave is true, which is consistent.\n"
+    "Final Answer: Zoe is a knight. Bram is a knave.\n\n"
     "Now solve the following puzzle:\n"
 )
 
 
+R1_MATH_SYSTEM = (
+    "A conversation between User and Assistant. The User asks a question, "
+    "and the Assistant solves it. The Assistant first thinks about the reasoning "
+    "process in the mind inside <think>...</think> tags and then provides the "
+    f"final answer inside <answer>...</answer> tags with the final value in {BOXED_PREFIX}}}."
+)
+
+R1_KK_SYSTEM = (
+    "A conversation between User and Assistant. The User asks a logic puzzle, "
+    "and the Assistant solves it. The Assistant first reasons inside <think>...</think> tags "
+    "and then states the exact role of every person inside <answer>...</answer> tags "
+    "(for example: Alice is a knight. Bob is a knave.)."
+)
+
+
+def chatml_turn(role: ChatRole, content: str) -> str:
+    """Render one closed ChatML turn (`<|im_start|>role\\ncontent<|im_end|>\\n`)."""
+    return f"{IM_START_TOKEN}{role}\n{content}{IM_END_TOKEN}\n"
+
+
+def render_chatml_prompt(system: str, user: str) -> str:
+    """Render a system + user ChatML prompt ending in an open assistant turn."""
+    return (
+        chatml_turn(ChatRole.SYSTEM, system)
+        + chatml_turn(ChatRole.USER, user)
+        + f"{IM_START_TOKEN}{ChatRole.ASSISTANT}\n"
+    )
+
+
+def _instruction_for(task: TaskName) -> str:
+    return MATH_INSTRUCTION if task is TaskName.MATH else KK_INSTRUCTION
+
+
+def _question_body(question: str, task: TaskName, use_one_shot_n2: bool) -> str:
+    body = question.strip()
+    if task is TaskName.KK and use_one_shot_n2:
+        body = f"{KK_ONE_SHOT_N2}{body}"
+    return body
+
+
 def render_prompt(
     question: str,
-    task: str,
-    template: str = "qwen_math",
+    task: TaskName | str,
+    template: PromptTemplate | str = PromptTemplate.QWEN_MATH,
     use_one_shot_n2: bool = False,
-) -> list[dict[str, str]] | str:
-    """Render a raw prompt string for Base model generation / verl parquet.
+) -> str:
+    """Render an exact raw prompt string for vLLM evaluation (`df["prompt_text"]`)."""
+    t_name = TaskName(task)
+    tpl = PromptTemplate(template)
+    body = _question_body(question, t_name, use_one_shot_n2)
+    instruction = _instruction_for(t_name)
 
-    Returns a plain prompt string (for Base models without baked-in chat RL, we feed
-    raw token prompts consistently across vLLM and verl).
-    """
-    if template not in VALID_TEMPLATES:
-        raise ValueError(f"Unknown template '{template}'. Expected one of {VALID_TEMPLATES}.")
-    if task not in ("math", "kk"):
-        raise ValueError(f"Unknown task '{task}'. Expected 'math' or 'kk'.")
-
-    body = question.strip()
-    if task == "kk" and use_one_shot_n2:
-        body = f"{KK_ONE_SHOT_N2}{body}"
-
-    instruction = MATH_INSTRUCTION if task == "math" else KK_INSTRUCTION
-
-    if template == "no_template":
+    if tpl is PromptTemplate.NO_TEMPLATE:
         return f"{instruction}\n\nQuestion: {body}\nAnswer:"
 
-    if template == "qwen_math":
-        return (
-            f"<|im_start|>system\n{instruction}<|im_end|>\n"
-            f"<|im_start|>user\n{body}<|im_end|>\n"
-            "<|im_start|>assistant\n"
-        )
+    if tpl is PromptTemplate.QWEN_MATH:
+        return render_chatml_prompt(system=instruction, user=body)
 
-    # r1_think
-    if task == "math":
-        r1_sys = (
-            "A conversation between User and Assistant. The User asks a question, "
-            "and the Assistant solves it. The Assistant first thinks about the reasoning "
-            "process in the mind inside <think>...</think> tags and then provides the "
-            "final answer inside <answer>...</answer> tags with the final value in \\boxed{}."
+    # PromptTemplate.R1_THINK
+    r1_sys = R1_MATH_SYSTEM if t_name is TaskName.MATH else R1_KK_SYSTEM
+    return f"{r1_sys}\nUser: {body}\nAssistant: {THINK_OPEN_TAG}"
+
+
+def build_prompt_messages(
+    question: str,
+    task: TaskName | str,
+    template: PromptTemplate | str = PromptTemplate.QWEN_MATH,
+    use_one_shot_n2: bool = False,
+) -> list[ChatMessage]:
+    """Build structured chat messages for `verl` `RLHFDataset` (`df["prompt"]`)."""
+    t_name = TaskName(task)
+    tpl = PromptTemplate(template)
+
+    if tpl is PromptTemplate.QWEN_MATH:
+        return [
+            ChatMessage(role=ChatRole.SYSTEM, content=_instruction_for(t_name)),
+            ChatMessage(
+                role=ChatRole.USER, content=_question_body(question, t_name, use_one_shot_n2)
+            ),
+        ]
+
+    return [
+        ChatMessage(
+            role=ChatRole.USER,
+            content=render_prompt(
+                question,
+                task=t_name,
+                template=tpl,
+                use_one_shot_n2=use_one_shot_n2,
+            ),
         )
-    else:
-        r1_sys = (
-            "A conversation between User and Assistant. The User asks a Knights and Knaves "
-            "logic puzzle, and the Assistant solves it. Knights always tell the truth and "
-            "knaves always lie. The Assistant first reasons inside <think>...</think> tags "
-            "and then states every person's identity inside <answer>...</answer> tags "
-            "(e.g., Alice is a knight. Bob is a knave.)."
-        )
-    return f"{r1_sys}\nUser: {body}\nAssistant: <think>"
+    ]
+
+
+def stop_strings_for_template(template: PromptTemplate | str) -> tuple[list[str], bool]:
+    """Return `(stop_strings, include_stop_str_in_output)` for Base-model vLLM generation."""
+    tpl = PromptTemplate(template)
+    if tpl is PromptTemplate.QWEN_MATH:
+        return [IM_END_TOKEN, ENDOFTEXT_TOKEN, IM_START_TOKEN], False
+    if tpl is PromptTemplate.R1_THINK:
+        return [ANSWER_CLOSE_TAG, IM_END_TOKEN, ENDOFTEXT_TOKEN], True
+    return [ENDOFTEXT_TOKEN, IM_END_TOKEN, NO_TEMPLATE_QUESTION_STOP], False

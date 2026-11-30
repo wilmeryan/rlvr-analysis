@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
-# Thin wrapper delegating to the typed Typer CLI (`rlvr sync`).
+# Thin wrapper delegating to the typed Typer CLI (`rlvr sync`; `.env` loaded via EnvSettings).
 set -euo pipefail
-
-if [[ -f .env ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source .env
-  set +a
-fi
 
 MODE="${1:-push}"
 SUBPATH="${2:-}"

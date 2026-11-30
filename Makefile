@@ -6,11 +6,9 @@ RUFF ?= $(if $(HAS_UV),$(UV) run ruff,ruff)
 TY ?= $(if $(HAS_UV),$(UV) run ty,ty)
 RLVR ?= $(PYTHON) -m rlvr_analysis.cli
 
-# Load .env automatically if present
-ifneq (,$(wildcard .env))
-include .env
-export
-endif
+# `.env` is loaded & validated directly by `rlvr_analysis.config.EnvSettings` (pydantic-settings),
+# never via Make `include .env` + `export` (which would export blank optional keys like
+# `CUDA_VISIBLE_DEVICES=""` or `HF_HOME=""` and override the shell environment).
 
 INFRA ?= h100_1gpu
 TEMPLATE ?= qwen_math
@@ -25,7 +23,7 @@ SWEEP ?= experiments/post1_switch_vs_skill/sweep.yaml
 NAME ?= rlvr_job
 CMD ?=
 
-.PHONY: help sync setup test test-gpu lint typecheck format nb-clean smoke-test data init-lora \
+.PHONY: help sync setup test test-gpu test-train-cpu lint typecheck format nb-clean smoke-test data init-lora \
         step0-audit train killswitch lr-sweep matrix sft-replay eval autopsy plots \
         sync-up sync-down tmux-cmd
 
@@ -43,6 +41,12 @@ test:
 
 test-gpu:
 	$(PYTHON) -m pytest -m "gpu" -v
+
+# End-to-end init-lora + sft-replay on a tiny offline model, in a throwaway CPU-only torch env
+test-train-cpu:
+	$(UV) run --index https://download.pytorch.org/whl/cpu \
+		--with torch --with transformers --with peft --with safetensors --with tokenizers \
+		python -m pytest tests/test_train_cpu.py -v
 
 lint:
 	$(RUFF) check rlvr_analysis tests

@@ -17,12 +17,19 @@ dry_run: false
 
 eval:
   adapter_path: null
+  lora_mask: null
+  val_file: null
+  max_tokens: null
+  save_token_ids: true
   temperature: 0.6
   top_p: 0.95
   n_samples: 1
   pass_k: 16
   pass_k_temperature: 1.0
   full_math500: false
+  full_test: false
+  log_wandb_table: true
+  wandb_table_samples: 24
 
 hydra:
   job:

@@ -24,8 +24,11 @@ algo:
   lr: 1e-4
 
 task:
+  use_hf_dataset: false
   train_file: data/processed/smoke_kk_train.parquet
   val_file: data/processed/smoke_kk_val.parquet
+  full_val_file: null
+  perturbed_val_file: null
   total_steps: 3
   eval_freq: 2
   save_freq: 2
@@ -41,4 +44,4 @@ task:
     7: 0
 
 logging:
-  hf_sync_enabled: 0
+  hf_sync_enabled: false

@@ -1,16 +1,11 @@
-"""Baseten-style 3-way rollout failure-mode tagger.
-
-Buckets every rollout into exactly one of:
-- `correct`: reward == 1.0
-- `doom_loop`: heavy n-gram repetition / degenerate tail cycling
-- `max_tokens`: hit MAX_TOKENS truncation (`stop_reason == "length"`) without a doom loop
-- `clean_wrong`: terminated cleanly (EOS/stop) with an incorrect answer
-"""
+"""Baseten-style 4-way rollout outcome & failure-mode tagger."""
 
 from __future__ import annotations
 
 import zlib
 from collections import Counter
+
+from rlvr_analysis.constants import TEXT_ENCODING, FailureMode, StopReason, is_pass
 
 
 def is_doom_loop(
@@ -33,7 +28,7 @@ def is_doom_loop(
             if top_count >= min_repeats:
                 return True
 
-    tail = cleaned[-tail_chars:].encode("utf-8")
+    tail = cleaned[-tail_chars:].encode(TEXT_ENCODING)
     if len(tail) >= 400:
         ratio = len(zlib.compress(tail, level=6)) / len(tail)
         if ratio < max_compression_ratio:
@@ -45,18 +40,18 @@ def is_doom_loop(
 def tag_failure_mode(
     completion: str,
     reward: float,
-    stop_reason: str = "stop",
+    stop_reason: str = StopReason.STOP.value,
     completion_len: int | None = None,
     max_tokens: int = 2048,
-) -> str:
-    """Assign a mutually exclusive 4-way tag (`correct` + 3 failure modes)."""
-    if reward >= 0.5:
-        return "correct"
+) -> FailureMode:
+    """Assign a mutually exclusive `FailureMode` enum (`correct` + 3 failure modes)."""
+    if is_pass(reward):
+        return FailureMode.CORRECT
     if is_doom_loop(completion):
-        return "doom_loop"
-    hit_limit = stop_reason.lower() == "length" or (
+        return FailureMode.DOOM_LOOP
+    hit_limit = stop_reason.lower() == StopReason.LENGTH or (
         completion_len is not None and completion_len >= max_tokens - 2
     )
     if hit_limit:
-        return "max_tokens"
-    return "clean_wrong"
+        return FailureMode.MAX_TOKENS
+    return FailureMode.CLEAN_WRONG
