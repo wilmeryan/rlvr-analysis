@@ -73,6 +73,7 @@ _NORM_EPS = 1e-12
 _LOG_EPS = 1e-12
 _TOP_TOKENS = 15
 _READOUT_TRACKS = (1, 2, 3)
+_READOUT_MAX_PROMPT_TOKENS = 1024
 
 
 def _has_torch() -> bool:
@@ -650,6 +651,35 @@ def _find_eval_pass8_by_prompt(
     return valid_counts, chosen_file
 
 
+def logit_lens_logits(
+    w_u: np.ndarray,
+    u_k: np.ndarray,
+    final_norm_gain: np.ndarray | None = None,
+) -> np.ndarray:
+    """First-order vocab logits written by residual direction `u_k`: `W_U @ (gamma * u_k)`.
+
+    `gamma` is the frozen final-RMSNorm channel gain sitting between the residual stream and
+    `W_U`. Scaling `u_k` is identical to `(W_U * gamma[None, :]) @ u_k` without copying `W_U`.
+    """
+    direction = np.asarray(u_k, dtype=np.float32)
+    if final_norm_gain is not None:
+        gain = np.asarray(final_norm_gain, dtype=np.float32)
+        if gain.shape != direction.shape:
+            raise ValueError(
+                f"Final-norm gain shape {gain.shape} does not match u_k shape {direction.shape}"
+            )
+        direction = gain * direction
+    return w_u @ direction
+
+
+def _final_norm_gain(model: Any) -> np.ndarray | None:
+    """Frozen final-norm gain (`model.model.norm.weight`), or `None` if the model has none."""
+    weight = getattr(getattr(getattr(model, "model", None), "norm", None), "weight", None)
+    if weight is None:
+        return None
+    return weight.detach().float().cpu().numpy()
+
+
 def run_logit_lens_and_prompt_readout(
     *,
     final_svd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
@@ -660,11 +690,14 @@ def run_logit_lens_and_prompt_readout(
     final_step: int | None = None,
     eval_rollouts_path: Path | None = None,
     max_prompts: int = 32,
+    max_prompt_tokens: int = _READOUT_MAX_PROMPT_TOKENS,
 ) -> tuple[str, JsonRow]:
     """Compute sign-aligned frozen-`lm_head` logit-lens tokens and base-model prompt firing magnitudes.
 
     Note: `h_last(x)` inputs to `o_proj` and `down_proj` are captured from the unadapted base
-    model (first-order `ΔW h_base(x)` readout). Requires `torch` and `transformers`.
+    model (first-order `ΔW h_base(x)` readout). Logits fold in the frozen final-norm gain.
+    Prompts longer than `max_prompt_tokens` raise instead of being truncated, so `h_last(x)` is
+    always the open assistant turn. Requires `torch` and `transformers`.
     """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -673,10 +706,21 @@ def run_logit_lens_and_prompt_readout(
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     logger.info("Loading base model %s on %s for logit-lens readout...", hf_model_path, device)
     tokenizer = AutoTokenizer.from_pretrained(hf_model_path)
-    model = AutoModelForCausalLM.from_pretrained(hf_model_path, dtype=dtype).to(device)
+    # `torch_dtype=` (not `dtype=`): transformers < 4.56 rejects `dtype=` with a TypeError.
+    model = AutoModelForCausalLM.from_pretrained(
+        hf_model_path,
+        torch_dtype=dtype,
+        device_map=device.type,
+    )
     model.eval()
 
     w_u = model.lm_head.weight.detach().float().cpu().numpy()  # [vocab, d_model]
+    final_norm_gain = _final_norm_gain(model)  # [d_model]
+    if final_norm_gain is None:
+        logger.warning(
+            "Base model %s exposes no `model.norm.weight`; logit lens uses raw `W_U @ u_k`.",
+            hf_model_path,
+        )
 
     residual_prefixes = sorted(
         (p for p in final_svd if _layer_and_module(p)[1] in RESIDUAL_WRITING_MODULES),
@@ -722,8 +766,15 @@ def run_logit_lens_and_prompt_readout(
             hooks.append(mod.register_forward_pre_hook(_make_pre_hook((layer, leaf))))
 
         with torch.no_grad():
-            for _pid, prompt_text in prompts_data:
-                enc = tokenizer(prompt_text, return_tensors="pt", truncation=True, max_length=1024)
+            for pid, prompt_text in prompts_data:
+                enc = tokenizer(prompt_text, return_tensors="pt")
+                n_prompt_tokens = int(enc["input_ids"].shape[1])
+                if n_prompt_tokens > max_prompt_tokens:
+                    raise ValueError(
+                        f"Prompt '{pid}' has {n_prompt_tokens} tokens, over the readout limit of "
+                        f"{max_prompt_tokens}. Truncating would drop the open assistant turn that "
+                        f"`h_last(x)` reads; raise the limit via `+svd.max_prompt_tokens=...`."
+                    )
                 enc = {k: v.to(device) for k, v in enc.items()}
                 model(**enc)
 
@@ -763,6 +814,7 @@ def run_logit_lens_and_prompt_readout(
         f"# Logit-Lens SVD Track Readout — `{run_name}`",
         "",
         f"- **Base model (`W_U` frozen):** `{hf_model_path}`",
+        f"- **Final-norm gain folded into logits (`W_U @ (γ ⊙ u_k)`):** `{final_norm_gain is not None}`",
         "- **Prompt hidden states `h(x)`:** captured from unadapted base model (first-order `ΔW h_base(x)` readout)",
         f"- **Validation file:** `{val_file}`",
         f"- **Prompts sampled for sign alignment & firing:** `{len(prompts_data)}`",
@@ -785,7 +837,7 @@ def run_logit_lens_and_prompt_readout(
             idx = k_1based - 1
             projs = (h_mat @ v_mat[:, idx]) if h_mat is not None else None
             u_k, v_k = orient_singular_pair(u_mat[:, idx], v_mat[:, idx], projections=projs)
-            logits = w_u @ u_k
+            logits = logit_lens_logits(w_u, u_k, final_norm_gain)
             top_pos = np.argsort(logits)[-_TOP_TOKENS:][::-1]
             top_neg = np.argsort(logits)[:_TOP_TOKENS]
             pos_str = ", ".join(
@@ -812,6 +864,7 @@ def run_logit_lens_and_prompt_readout(
         "enabled": True,
         "hf_model_path": hf_model_path,
         "hidden_state_source": "base_model",
+        "final_norm_gain_folded": final_norm_gain is not None,
         "val_file": str(val_file) if val_file is not None else None,
         "eval_rollouts_file": str(eval_rollouts_file) if eval_rollouts_file is not None else None,
         "n_prompts": len(prompts_data),
@@ -877,6 +930,7 @@ def analyze_svd_trajectory(
     eval_rollouts_path: Path | None = None,
     ws: WorkspacePaths | None = None,
     max_readout_prompts: int = 32,
+    max_readout_prompt_tokens: int = _READOUT_MAX_PROMPT_TOKENS,
 ) -> tuple[list[SvdModuleStepRow], JsonRow]:
     """Compute exact thin-QR SVD trajectories for all checkpoints of `run_dir` and write artifacts."""
     run_paths = RunPaths.coerce(run_dir)
@@ -1074,6 +1128,7 @@ def analyze_svd_trajectory(
             final_step=final_step,
             eval_rollouts_path=eval_rollouts_path,
             max_prompts=max_readout_prompts,
+            max_prompt_tokens=max_readout_prompt_tokens,
         )
         summary["readout"] = readout_meta
     else:
@@ -1108,6 +1163,11 @@ def main(cfg: DictConfig) -> None:
     )
     with_readout = bool(svd_cfg.get("with_readout", False))
     max_readout_prompts = int(svd_cfg.get("max_readout_prompts", 32))
+    max_readout_prompt_tokens = int(
+        svd_cfg.get(
+            "max_prompt_tokens", cfg.model.get("max_prompt_tokens", _READOUT_MAX_PROMPT_TOKENS)
+        )
+    )
     eval_rollouts_path = optional_path(svd_cfg.get("eval_rollouts"))
 
     # Prefer the run's own `config_resolved.yaml` for model/val_file unless explicitly overridden.
@@ -1142,6 +1202,7 @@ def main(cfg: DictConfig) -> None:
         eval_rollouts_path=eval_rollouts_path,
         ws=ws,
         max_readout_prompts=max_readout_prompts,
+        max_readout_prompt_tokens=max_readout_prompt_tokens,
     )
 
 

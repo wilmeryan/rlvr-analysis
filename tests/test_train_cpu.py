@@ -469,6 +469,7 @@ def test_svd_tracks_torch_readout_and_peft_reload(
     assert summary["steps"] == [2, 3]
     assert summary["readout"]["enabled"] is True
     assert summary["readout"]["hidden_state_source"] == "base_model"
+    assert summary["readout"]["final_norm_gain_folded"] is True
     assert summary["readout"]["eval_rollouts_file"] == str(eval_dir / "rollouts.jsonl")
     assert summary["readout"]["n_prompts"] == 4
     assert summary["readout"]["n_matched_pass8_prompts"] == 4
@@ -504,6 +505,25 @@ def test_svd_tracks_torch_readout_and_peft_reload(
             run_name="svd_readout_run",
             ws=ws,
             max_prompts=2,
+        )
+
+    # 4c. Over-length prompts fail loudly instead of right-truncating away the assistant turn
+    good_svd = {
+        "base_model.model.model.layers.0.mlp.down_proj": (
+            np.ones((32, 2), dtype=np.float32),
+            np.ones((2,), dtype=np.float32),
+            np.ones((64, 2), dtype=np.float32),
+        )
+    }
+    with pytest.raises(ValueError, match="over the readout limit of 3"):
+        run_logit_lens_and_prompt_readout(
+            final_svd=good_svd,
+            hf_model_path=str(tiny_model_dir),
+            val_file=val_file,
+            run_name="svd_readout_run",
+            ws=ws,
+            max_prompts=2,
+            max_prompt_tokens=3,
         )
 
     # 5. Materialize surgical mute_track1_mid BF16 adapter & reload into real PeftModel

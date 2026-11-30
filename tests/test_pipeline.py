@@ -1800,6 +1800,31 @@ def test_compute_lora_qr_svd_matches_dense_svd_without_materializing_ba() -> Non
             ) < 1e-5
 
 
+def test_logit_lens_logits_folds_final_norm_gain() -> None:
+    import numpy as np
+
+    from rlvr_analysis.autopsy.svd_tracks import logit_lens_logits
+
+    rng = np.random.default_rng(7)
+    w_u = rng.standard_normal((20, 6)).astype(np.float32)
+    u_k = rng.standard_normal(6).astype(np.float32)
+    gain = np.array([2.0, 0.0, 10.0, 1.0, -0.5, 3.0], dtype=np.float32)
+
+    np.testing.assert_allclose(logit_lens_logits(w_u, u_k), w_u @ u_k, rtol=1e-6)
+    np.testing.assert_allclose(
+        logit_lens_logits(w_u, u_k, gain), (w_u * gain[None, :]) @ u_k, rtol=1e-5, atol=1e-6
+    )
+
+    # A direction living only in a zero-gain channel writes nothing to the vocab.
+    dead = np.zeros(6, dtype=np.float32)
+    dead[1] = 1.0
+    assert np.all(logit_lens_logits(w_u, dead, gain) == 0.0)
+    assert np.any(logit_lens_logits(w_u, dead) != 0.0)
+
+    with pytest.raises(ValueError, match="does not match u_k shape"):
+        logit_lens_logits(w_u, u_k, gain[:5])
+
+
 def test_svd_trajectory_sign_invariance_a0_escape_and_compare_run(tmp_path: Path) -> None:
     import numpy as np
     import pandas as pd
