@@ -2296,9 +2296,12 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
                 hdr = json.loads(fh.read(hlen))
             assert {m["dtype"] for k, m in hdr.items() if k != "__metadata__"} == {"BF16"}
 
+            # The null control is explicitly the second generate() call on the `full` LoRA
+            # (never inferred from a seed threshold that per-variant seeds could cross).
+            n_full_calls = sum(1 for name, *_ in seen_loras if name == "full")
             sched_key = (
                 "full_null"
-                if (lora_request.lora_name == "full" and sp.seed is not None and sp.seed > 100)
+                if lora_request.lora_name == "full" and n_full_calls == 2
                 else lora_request.lora_name
             )
             hits = hit_schedule[sched_key]
@@ -2346,19 +2349,34 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
     assert llm_init_calls[0]["enable_lora"] is True
     assert llm_init_calls[0]["max_loras"] == 4
     assert llm_init_calls[0]["max_lora_rank"] == 32
+    # Every variant is an independent draw (own seed), like the null control: sharing `full`'s
+    # seed would replay its random numbers and bias net_unlocked_frac downward.
     assert [(name, seed) for name, _, _, seed in seen_loras] == [
         ("full", 1),
-        ("chord_0p4", 1),
-        ("mute_track1_all", 1),
-        ("mute_track1_mid", 1),
+        ("chord_0p4", 101),
+        ("mute_track1_all", 201),
+        ("mute_track1_mid", 301),
         ("full", 1001),
     ]
+    expected_seeds = {
+        "full": 1,
+        "chord_0p4": 101,
+        "mute_track1_all": 201,
+        "mute_track1_mid": 301,
+        "full_null": 1001,
+    }
+    assert eval_svd_bridge.bridge_variant_seeds(1) == expected_seeds
+    for base_seed in (0, 1, 7, 900, 1000, 12345):
+        seeds = eval_svd_bridge.bridge_variant_seeds(base_seed)
+        assert seeds["full"] == base_seed
+        assert len(set(seeds.values())) == len(seeds) == 5
 
     out_dir = tmp_path / "runs" / "evals" / "svd_bridge_kk_post1_kk_r32_s1_step_500"
     summary = read_json(out_dir / "summary.json")
     assert summary["mid_band"] == [2, 3]
     assert summary["sampling_seed"] == 1
     assert summary["null_sampling_seed"] == 1001
+    assert summary["variant_seeds"] == expected_seeds
     assert summary["stratum_counts"] == {"routine_solved": 1, "frontier": 1, "trap_0of8": 1}
     assert summary["unlocked_count"] == 1
     assert summary["unlocked_frac"] == 1.0
@@ -2540,7 +2558,7 @@ def test_svd_review_regressions_null_control_discovery_and_hydra_preservation(
     assert chosen_eval_auto == ws.evals_dir / "kk_post1_kk_r32_s1_step_200_n8" / "rollouts.jsonl"
 
     # 4. global_step_* discovery, step_k precedence over global_step_k, final/ step from metrics.jsonl,
-    #    abs_cos_u_step == {} on first step, and Hydra training directory preservation
+    #    abs_cos_u_step values None on first step, and Hydra training directory preservation
     def _write_tiny_adapter(dst: Path, b_scale: float) -> None:
         dst.mkdir(parents=True, exist_ok=True)
         (dst / "adapter_config.json").write_text(
@@ -2583,9 +2601,12 @@ def test_svd_review_regressions_null_control_discovery_and_hydra_preservation(
     _, sft_ckpts = discover_run_checkpoints(run_sft.root)
     assert [s for s, _ in sft_ckpts] == [64]
 
-    # abs_cos_u_step is empty on first step (no fake 0.0), populated on second step
+    # abs_cos_u_step keeps its track keys with None on first step (no fake 0.0, and no empty
+    # struct that Parquet cannot write), populated on second step
     traj_rows, traj_sum = analyze_svd_trajectory(run_gs.root)
-    assert next(r for r in traj_rows if r.step == 10).abs_cos_u_step == {}
+    first_step_cos = next(r for r in traj_rows if r.step == 10).abs_cos_u_step
+    assert first_step_cos
+    assert all(v is None for v in first_step_cos.values())
     assert traj_sum["by_step"]["10"]["abs_cos_u_step"] == {}
     assert traj_sum["by_step"]["20"]["abs_cos_u_step"]["1"] >= 0.99
 
@@ -2627,3 +2648,79 @@ def test_svd_review_regressions_null_control_discovery_and_hydra_preservation(
     )
     assert (hydra_dot / "overrides.yaml").read_text() == orig_overrides
     assert (hydra_dot / "config.yaml").read_text() == orig_cfg
+
+
+def test_svd_trajectory_single_positive_checkpoint_parquet_and_figure(tmp_path: Path) -> None:
+    """A run with exactly one positive checkpoint (e.g. non-chrono SFT `final/`) must not crash."""
+    import numpy as np
+    import pandas as pd
+
+    from rlvr_analysis.autopsy.svd_tracks import analyze_svd_trajectory
+    from rlvr_analysis.config import WorkspacePaths
+    from rlvr_analysis.plots.svd_figures import render_svd_bridge_figure
+    from rlvr_analysis.train.telemetry import save_safetensors_numpy
+
+    rng = np.random.default_rng(7)
+    rank = 4
+    prefix = "base_model.model.model.layers.0.self_attn.o_proj"
+
+    def _write_adapter(dst: Path, *, zero_b: bool = False) -> None:
+        dst.mkdir(parents=True, exist_ok=True)
+        (dst / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": 32, "target_modules": ["o_proj"]})
+        )
+        b = np.zeros((12, rank)) if zero_b else rng.standard_normal((12, rank))
+        save_safetensors_numpy(
+            {
+                f"{prefix}.lora_A.weight": rng.standard_normal((rank, 12)).astype(np.float32),
+                f"{prefix}.lora_B.weight": b.astype(np.float32),
+            },
+            dst / "adapter_model.safetensors",
+        )
+
+    ws = WorkspacePaths(runs_root=tmp_path / "runs")
+
+    # (a) RL-style: step_0 A_0 plus a single milestone step_10
+    run_single = ws.run("post1_kk_r4_single")
+    _write_adapter(run_single.checkpoints_dir / "step_0", zero_b=True)
+    _write_adapter(run_single.checkpoints_dir / "step_10")
+
+    # (b) SFT-style: only checkpoints/final/, step inferred from metrics.jsonl
+    run_sft = ws.run("post1_kk_sft_last_r4")
+    _write_adapter(run_sft.checkpoints_dir / "final")
+    run_sft.root.mkdir(parents=True, exist_ok=True)
+    run_sft.metrics_file.write_text(
+        json.dumps({"step": 32, "sft_loss": 1.2})
+        + "\n"
+        + json.dumps({"step": 64, "sft_loss": 0.4})
+        + "\n"
+    )
+
+    for run_paths, expected_step in ((run_single, 10), (run_sft, 64)):
+        rows, summary = analyze_svd_trajectory(run_paths.root)
+        assert summary["steps"] == [expected_step]
+        assert len(rows) == 1
+        track_keys = {str(k) for k in summary["track_indices"]}
+        assert track_keys
+
+        # First (and only) step: keys present, values None (no previous step, not a fake 0.0)
+        assert set(rows[0].abs_cos_u_step) == track_keys
+        assert all(v is None for v in rows[0].abs_cos_u_step.values())
+        assert summary["by_step"][str(expected_step)]["abs_cos_u_step"] == {}
+        # Real (non-null) lock-in vs. final stays populated
+        assert rows[0].abs_cos_u_to_final["1"] >= 0.99
+
+        # Parquet round-trip keeps the struct children and the nulls
+        df = pd.read_parquet(run_paths.svd_trajectory_file)
+        assert len(df) == 1
+        assert int(df["step"].iloc[0]) == expected_step
+        step_cos = df["abs_cos_u_step"].iloc[0]
+        assert set(step_cos) == track_keys
+        assert all(pd.isna(v) for v in step_cos.values())
+        assert all(v is not None and v == v for v in df["abs_cos_u_to_final"].iloc[0].values())
+
+        svg_path, png_path = render_svd_bridge_figure(
+            run_paths.root, out_dir=tmp_path / f"figs_{run_paths.root.name}", ws=ws
+        )
+        assert svg_path.stat().st_size > 1000
+        assert png_path.stat().st_size > 1000

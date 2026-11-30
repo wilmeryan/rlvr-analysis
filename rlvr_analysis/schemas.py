@@ -238,7 +238,7 @@ class SvdModuleStepRow(Record):
     r_eff: Rounded6
     abs_cos_u_to_final: dict[str, Rounded6]
     abs_cos_v_to_final: dict[str, Rounded6]
-    abs_cos_u_step: dict[str, Rounded6]
+    abs_cos_u_step: dict[str, Rounded6 | None]
     subspace_overlap_u_to_final: dict[str, Rounded6]
     raw_a_cos_to_a0: Rounded6 | None = None
     a0_subspace_energy_frac: Rounded6 | None = None
@@ -291,6 +291,7 @@ class SvdBridgeSummary(Record):
     sampling_top_p: float = 1.0
     sampling_seed: int | None = None
     null_sampling_seed: int | None = None
+    variant_seeds: dict[str, int] | None = None
     n_prompts: int
     stratum_counts: dict[str, int]
     variants: dict[str, SvdBridgeVariantSummary]

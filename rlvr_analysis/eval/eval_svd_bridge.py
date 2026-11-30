@@ -40,6 +40,7 @@ from rlvr_analysis.constants import (
     SVD_BRIDGE_MIN_SAMPLES,
     SVD_BRIDGE_NULL_SEED_OFFSET,
     SVD_BRIDGE_NULL_VARIANT,
+    SVD_BRIDGE_VARIANT_SEED_STRIDE,
     TEXT_ENCODING,
     UNLOCKED_EXAMPLES_FILENAME,
     VERL_ADAPTER_SUBDIR,
@@ -88,6 +89,25 @@ _ALL_VARIANTS: tuple[SvdBridgeVariant, ...] = (
     SvdBridgeVariant.MUTE_TRACK1_ALL,
     SvdBridgeVariant.MUTE_TRACK1_MID,
 )
+
+
+def bridge_variant_seeds(sampling_seed: int) -> dict[str, int]:
+    """Per-variant vLLM sampling seeds: every variant (and the null) is an independent draw.
+
+    vLLM per-request seeds replay the same random numbers per sample, so variants sharing one
+    seed would largely repeat `full`'s draws while the null control is fresh, biasing
+    `net_unlocked_frac` downward. `full` keeps `sampling_seed`; the variant with LoRA id `i`
+    (1-based order in `_ALL_VARIANTS`) uses `sampling_seed + STRIDE * (i - 1)`; the null control
+    uses `sampling_seed + SVD_BRIDGE_NULL_SEED_OFFSET`.
+    """
+    seeds = {
+        var.value: sampling_seed + SVD_BRIDGE_VARIANT_SEED_STRIDE * idx
+        for idx, var in enumerate(_ALL_VARIANTS)
+    }
+    seeds[SVD_BRIDGE_NULL_VARIANT] = sampling_seed + SVD_BRIDGE_NULL_SEED_OFFSET
+    if len(set(seeds.values())) != len(seeds):
+        raise ValueError(f"SVD bridge variant seeds collide: {seeds}")
+    return seeds
 
 
 def modify_lora_pair_svd(
@@ -333,6 +353,7 @@ def evaluate_bridge_results(
     sampling_top_p: float = 1.0,
     sampling_seed: int | None = None,
     null_sampling_seed: int | None = None,
+    variant_seeds: dict[str, int] | None = None,
 ) -> tuple[SvdBridgeSummary, str]:
     """Compute stratified bridge metrics, null-controlled unlocked fraction, oracle ceiling, and MD."""
     if SvdBridgeVariant.FULL.value not in rollouts_by_variant:
@@ -454,6 +475,7 @@ def evaluate_bridge_results(
         sampling_top_p=float(sampling_top_p),
         sampling_seed=sampling_seed,
         null_sampling_seed=null_sampling_seed,
+        variant_seeds=dict(variant_seeds) if variant_seeds is not None else None,
         n_prompts=len(prompt_order),
         stratum_counts={s.value: len(prompts_by_stratum[s]) for s in BridgeStratum},
         variants=variant_summaries,
@@ -592,27 +614,21 @@ def main(cfg: DictConfig) -> None:
         if raw_seed is not None and not is_null_like(raw_seed)
         else int(cfg.get("seed", 1))
     )
-    null_sampling_seed = sampling_seed + SVD_BRIDGE_NULL_SEED_OFFSET
+    variant_seeds = bridge_variant_seeds(sampling_seed)
+    null_sampling_seed = variant_seeds[SVD_BRIDGE_NULL_VARIANT]
 
     stop_strs, include_stop = stop_strings_for_template(tpl)
-    sp = SamplingParams(
-        n=n_samples,
-        temperature=sampling_temp,
-        top_p=sampling_top_p,
-        max_tokens=max_resp_tokens,
-        stop=stop_strs,
-        include_stop_str_in_output=include_stop,
-        seed=sampling_seed,
-    )
-    sp_null = SamplingParams(
-        n=n_samples,
-        temperature=sampling_temp,
-        top_p=sampling_top_p,
-        max_tokens=max_resp_tokens,
-        stop=stop_strs,
-        include_stop_str_in_output=include_stop,
-        seed=null_sampling_seed,
-    )
+
+    def _sampling_params(seed: int) -> Any:
+        return SamplingParams(
+            n=n_samples,
+            temperature=sampling_temp,
+            top_p=sampling_top_p,
+            max_tokens=max_resp_tokens,
+            stop=stop_strs,
+            include_stop_str_in_output=include_stop,
+            seed=seed,
+        )
 
     rollouts_by_variant: dict[str, list[EvalRolloutRecord]] = {}
     resolved_mid_band: tuple[int, int] = (10, 26)
@@ -684,9 +700,11 @@ def main(cfg: DictConfig) -> None:
                 var.value,
                 len(prompts),
                 n_samples,
-                sampling_seed,
+                variant_seeds[var.value],
             )
-            outputs = llm.generate(prompts, sp, lora_request=lora_req)
+            outputs = llm.generate(
+                prompts, _sampling_params(variant_seeds[var.value]), lora_request=lora_req
+            )
             rollouts_by_variant[var.value] = _grade_outputs(outputs)
 
         # Null control: fresh independent draw of `full` (same loaded LoRA, distinct seed)
@@ -698,7 +716,9 @@ def main(cfg: DictConfig) -> None:
             n_samples,
             null_sampling_seed,
         )
-        null_outputs = llm.generate(prompts, sp_null, lora_request=full_lora_req)
+        null_outputs = llm.generate(
+            prompts, _sampling_params(null_sampling_seed), lora_request=full_lora_req
+        )
         rollouts_by_variant[SVD_BRIDGE_NULL_VARIANT] = _grade_outputs(null_outputs)
 
     summary, unlocked_md = evaluate_bridge_results(
@@ -715,6 +735,7 @@ def main(cfg: DictConfig) -> None:
         sampling_top_p=sampling_top_p,
         sampling_seed=sampling_seed,
         null_sampling_seed=null_sampling_seed,
+        variant_seeds=variant_seeds,
     )
 
     tag = bridge_adapter_tag(adapter_path)

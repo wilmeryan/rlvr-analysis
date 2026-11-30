@@ -935,7 +935,9 @@ def analyze_svd_trajectory(
             frob_T = final_frob.get(prefix, frob_t)
             abs_cos_u_final: dict[str, float] = {}
             abs_cos_v_final: dict[str, float] = {}
-            abs_cos_u_prev: dict[str, float] = {}
+            # First checkpoint has no previous step: keep the track keys with `None` (not a fake
+            # 0.0, and not `{}` — an empty struct column cannot be written to Parquet).
+            abs_cos_u_prev: dict[str, float | None] = {}
             sub_ov_final: dict[str, float] = {}
 
             prev_entry = prev_svd.get(prefix) if prev_svd is not None else None
@@ -953,16 +955,17 @@ def analyze_svd_trajectory(
                     abs_cos_u_final[k_key] = 0.0
                     abs_cos_v_final[k_key] = 0.0
 
-                if prev_entry is not None:
-                    if idx < u_t.shape[1] and idx < prev_entry[0].shape[1]:
-                        abs_cos_u_prev[k_key] = _abs_cos_vec(
-                            u_t[:, idx],
-                            prev_entry[0][:, idx],
-                            float(s_t[idx]),
-                            float(prev_entry[1][idx]),
-                        )
-                    else:
-                        abs_cos_u_prev[k_key] = 0.0
+                if prev_entry is None:
+                    abs_cos_u_prev[k_key] = None
+                elif idx < u_t.shape[1] and idx < prev_entry[0].shape[1]:
+                    abs_cos_u_prev[k_key] = _abs_cos_vec(
+                        u_t[:, idx],
+                        prev_entry[0][:, idx],
+                        float(s_t[idx]),
+                        float(prev_entry[1][idx]),
+                    )
+                else:
+                    abs_cos_u_prev[k_key] = 0.0
 
                 sub_ov_final[k_key] = _subspace_overlap_topk(u_t, u_final, k, frob_t, frob_T)
 

@@ -399,6 +399,7 @@ SVD_BRIDGE_NULL_VARIANT: Final[str] = "full_null"
 UNLOCKED_EXAMPLES_FILENAME: Final[str] = "unlocked_examples.md"
 SVD_BRIDGE_CHORD_SCALE: Final[float] = 0.4
 SVD_BRIDGE_MIN_SAMPLES: Final[int] = 8
+SVD_BRIDGE_VARIANT_SEED_STRIDE: Final[int] = 100
 SVD_BRIDGE_NULL_SEED_OFFSET: Final[int] = 1000
 FIG5_SVD_BRIDGE_STEM: Final[str] = "fig5_svd_tracks_bridge"
 HF_SYNC_IGNORE_PATTERNS: Final[tuple[str, ...]] = (

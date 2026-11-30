@@ -456,7 +456,14 @@ def eval_svd_bridge(
     ] = SVD_BRIDGE_CHORD_SCALE,
     seed: Annotated[
         int | None,
-        typer.Option("--seed", "-s", help="Sampling seed (null control uses seed + 1000)"),
+        typer.Option(
+            "--seed",
+            "-s",
+            help=(
+                "Sampling seed for `full`; every other variant gets its own independent seed "
+                "(seed + 100 * variant index; null control uses seed + 1000)"
+            ),
+        ),
     ] = None,
     val_file: Annotated[
         str | None, typer.Option("--val-file", help="Optional custom validation parquet path")
