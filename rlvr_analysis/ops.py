@@ -2,34 +2,99 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 import urllib.request
-from dataclasses import dataclass
-from typing import Any
+from string import Template
+from typing import Annotated, Any
 
-from rlvr_analysis.config import VAST_API_BASE_URL, EnvSettings, WatchAlertKind, get_logger
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+from rlvr_analysis.config import EnvSettings, get_logger
+from rlvr_analysis.constants import (
+    DEFAULT_REMOTE_DIR,
+    DEFAULT_SSH_PORT,
+    DONE_FILENAME,
+    IDLE_GPU_UTIL_PCT,
+    LOG_STEP_PATTERN,
+    RUNS_DIRNAME,
+    TEXT_ENCODING,
+    TRAIN_LOG_FILENAME,
+    VAST_API_BASE_URL,
+    VAST_SSH_USER,
+    EnvVar,
+    VastInstanceStatus,
+    WatchAlertKind,
+)
 
 logger = get_logger(__name__)
 
+_HEALTHY_STATUSES = frozenset({VastInstanceStatus.RUNNING.value, VastInstanceStatus.LOADING.value})
+_SSH_ERROR_MAX_CHARS = 240
+_MIN_POLL_INTERVAL_SEC = 5
 
-@dataclass(frozen=True)
-class VastInstanceInfo:
+
+def _lenient(cast: type[float] | type[int]) -> BeforeValidator:
+    """Coerce with `cast`, mapping missing or unparseable API values to `None`."""
+
+    def _coerce(value: Any) -> float | int | None:
+        if value is None:
+            return None
+        try:
+            return cast(value)
+        except (TypeError, ValueError):
+            return None
+
+    return BeforeValidator(_coerce)
+
+
+LenientFloat = Annotated[float | None, _lenient(float)]
+LenientInt = Annotated[int | None, _lenient(int)]
+NonEmptyStr = Annotated[str | None, BeforeValidator(lambda v: str(v) if v else None)]
+
+
+class _OpsModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", populate_by_name=True)
+
+
+class VastInstanceInfo(_OpsModel):
+    """Live Vast.ai instance state parsed from the REST API (unknown fields ignored)."""
+
     instance_id: int
     status: str
-    dph_total: float | None = None
-    gpu_util: float | None = None
-    disk_space_gb: float | None = None
-    ssh_host: str | None = None
-    ssh_port: int | None = None
+    dph_total: LenientFloat = None
+    gpu_util: LenientFloat = None
+    disk_space_gb: LenientFloat = Field(default=None, validation_alias="disk_space")
+    ssh_host: NonEmptyStr = None
+    ssh_port: LenientInt = None
+
+    @classmethod
+    def from_api(cls, instance_id: int, payload: dict[str, Any]) -> VastInstanceInfo:
+        status = payload.get("actual_status") or payload.get("cur_state")
+        return cls.model_validate(
+            {
+                **payload,
+                "instance_id": int(instance_id),
+                "status": str(status or VastInstanceStatus.UNKNOWN).lower(),
+            }
+        )
+
+    @property
+    def is_healthy(self) -> bool:
+        return self.status in _HEALTHY_STATUSES
+
+    @property
+    def is_running(self) -> bool:
+        return self.status == VastInstanceStatus.RUNNING
 
 
-@dataclass(frozen=True)
-class RemoteRunSnapshot:
+class RemoteRunSnapshot(_OpsModel):
+    """GPU / disk / training-progress probe of a remote host (the JSON emitted over SSH)."""
+
     ok: bool
     error: str | None = None
     gpu_util: float | None = None
@@ -43,8 +108,7 @@ class RemoteRunSnapshot:
     total_runs: int = 0
 
 
-@dataclass(frozen=True)
-class WatchAlert:
+class WatchAlert(_OpsModel):
     kind: WatchAlertKind
     message: str
 
@@ -57,7 +121,7 @@ def _vast_api_request(
     timeout_sec: float = 15.0,
 ) -> dict[str, Any]:
     url = f"{VAST_API_BASE_URL.rstrip('/')}/{path.lstrip('/')}"
-    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    body = json.dumps(payload).encode(TEXT_ENCODING) if payload is not None else None
     req = urllib.request.Request(
         url=url,
         data=body,
@@ -69,7 +133,7 @@ def _vast_api_request(
         },
     )
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = resp.read().decode(TEXT_ENCODING)
         return json.loads(raw) if raw.strip() else {}
 
 
@@ -82,26 +146,7 @@ def fetch_vast_instance(instance_id: int, api_key: str) -> VastInstanceInfo:
     if not isinstance(inst, dict):
         inst = {}
 
-    def _opt_float(val: Any) -> float | None:
-        with contextlib.suppress(TypeError, ValueError):
-            return float(val) if val is not None else None
-        return None
-
-    def _opt_int(val: Any) -> int | None:
-        with contextlib.suppress(TypeError, ValueError):
-            return int(val) if val is not None else None
-        return None
-
-    status = str(inst.get("actual_status") or inst.get("cur_state") or "unknown").lower()
-    return VastInstanceInfo(
-        instance_id=int(instance_id),
-        status=status,
-        dph_total=_opt_float(inst.get("dph_total")),
-        gpu_util=_opt_float(inst.get("gpu_util")),
-        disk_space_gb=_opt_float(inst.get("disk_space")),
-        ssh_host=str(inst["ssh_host"]) if inst.get("ssh_host") else None,
-        ssh_port=_opt_int(inst.get("ssh_port")),
-    )
+    return VastInstanceInfo.from_api(instance_id, inst)
 
 
 def stop_vast_instance(instance_id: int, api_key: str) -> bool:
@@ -110,7 +155,7 @@ def stop_vast_instance(instance_id: int, api_key: str) -> bool:
         "PUT",
         f"instances/{int(instance_id)}/",
         api_key=api_key,
-        payload={"state": "stopped"},
+        payload={"state": VastInstanceStatus.STOPPED.value},
     )
     logger.info("Sent STOP request to Vast.ai instance %d (disk preserved).", int(instance_id))
     return True
@@ -125,22 +170,26 @@ def maybe_auto_stop_vast_instance(
     should_stop = cfg.vast_auto_stop if enabled_override is None else bool(enabled_override)
     if not should_stop:
         return False
-    if not cfg.vast_api_key or cfg.vast_instance_id is None:
+    api_key = cfg.vast_api_key_value
+    if not api_key or cfg.vast_instance_id is None:
         logger.warning(
             "VAST_AUTO_STOP requested, but VAST_API_KEY or VAST_INSTANCE_ID/CONTAINER_ID is missing."
         )
         return False
     try:
-        return stop_vast_instance(cfg.vast_instance_id, cfg.vast_api_key)
+        return stop_vast_instance(cfg.vast_instance_id, api_key)
     except Exception as exc:
         logger.error("Failed to auto-stop Vast.ai instance %s: %s", cfg.vast_instance_id, exc)
         return False
 
 
-_REMOTE_PROBE_SNIPPET = """
+# Runs on the remote host with only the stdlib; `$placeholders` are filled from the constants
+# that define the local artifact layout, so the probe can never drift from `RunPaths`.
+_REMOTE_PROBE_TEMPLATE = Template(
+    """
 import glob, json, os, re, shutil, subprocess, time
-root = os.path.expanduser(os.environ.get("RLVR_WATCH_DIR", "."))
-runs_dir = os.path.join(root, "runs")
+root = os.path.expanduser(os.environ.get($watch_dir_env, "."))
+runs_dir = os.path.join(root, $runs_dirname)
 out = {"done_runs": 0, "total_runs": 0}
 try:
     out["disk_free_gb"] = round(shutil.disk_usage(root if os.path.exists(root) else "/").free / (1024**3), 1)
@@ -162,8 +211,8 @@ if os.path.isdir(runs_dir):
     newest = None
     for entry in sorted(os.listdir(runs_dir)):
         rdir = os.path.join(runs_dir, entry)
-        tlog = os.path.join(rdir, "train.log")
-        done = os.path.exists(os.path.join(rdir, "DONE"))
+        tlog = os.path.join(rdir, $train_log_filename)
+        done = os.path.exists(os.path.join(rdir, $done_filename))
         if os.path.isdir(rdir) and (os.path.exists(tlog) or done):
             out["total_runs"] += 1
             if done:
@@ -180,18 +229,41 @@ if os.path.isdir(runs_dir):
         with open(tlog, "rb") as fh:
             fh.seek(max(0, size - 16384))
             tail_txt = fh.read().decode("utf-8", errors="replace")
-        steps = re.findall(r"(?:global_step|step)\\s*[:=]\\s*(\\d+)", tail_txt, flags=re.I)
+        steps = re.findall($log_step_pattern, tail_txt, flags=re.I)
         if steps:
             out["latest_step"] = int(steps[-1])
 import sys
 sys.stdout.write(json.dumps(out) + "\\n")
-""".strip()
+"""
+)
+_REMOTE_PROBE_SNIPPET = _REMOTE_PROBE_TEMPLATE.substitute(
+    watch_dir_env=repr(EnvVar.RLVR_WATCH_DIR.value),
+    runs_dirname=repr(RUNS_DIRNAME),
+    train_log_filename=repr(TRAIN_LOG_FILENAME),
+    done_filename=repr(DONE_FILENAME),
+    log_step_pattern=repr(LOG_STEP_PATTERN),
+).strip()
+
+
+def build_remote_probe_command(remote_dir: str = DEFAULT_REMOTE_DIR) -> str:
+    """Shell command (run by the remote login shell) that prints one JSON health snapshot."""
+    return (
+        f"{EnvVar.RLVR_WATCH_DIR}={shlex.quote(remote_dir)} "
+        f"python3 -c {shlex.quote(_REMOTE_PROBE_SNIPPET)}"
+    )
+
+
+def parse_remote_probe_output(raw: str) -> RemoteRunSnapshot:
+    """Parse the last JSON line of the probe's stdout (tolerating login-shell banner noise)."""
+    lines = [ln for ln in raw.splitlines() if ln.strip().startswith("{")]
+    payload = json.loads(lines[-1]) if lines else {}
+    return RemoteRunSnapshot.model_validate({**payload, "ok": True})
 
 
 def probe_remote_ssh(
     ssh_target: str,
-    port: int = 22,
-    remote_dir: str = "/workspace/rlvr-analysis",
+    port: int = DEFAULT_SSH_PORT,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
     timeout_sec: int = 12,
 ) -> RemoteRunSnapshot:
     """Probe GPU utilization, free disk, and active `train.log` progress over SSH."""
@@ -206,7 +278,7 @@ def probe_remote_ssh(
         "-p",
         str(int(port)),
         ssh_target,
-        f"RLVR_WATCH_DIR={remote_dir} python3 -c {json.dumps(_REMOTE_PROBE_SNIPPET)}",
+        build_remote_probe_command(remote_dir),
     ]
     try:
         raw = subprocess.check_output(
@@ -215,22 +287,9 @@ def probe_remote_ssh(
             text=True,
             timeout=timeout_sec + 5,
         ).strip()
-        lines = [ln for ln in raw.splitlines() if ln.strip().startswith("{")]
-        payload = json.loads(lines[-1]) if lines else {}
-        return RemoteRunSnapshot(
-            ok=True,
-            gpu_util=payload.get("gpu_util"),
-            gpu_mem_used_gb=payload.get("gpu_mem_used_gb"),
-            gpu_mem_total_gb=payload.get("gpu_mem_total_gb"),
-            disk_free_gb=payload.get("disk_free_gb"),
-            active_run=payload.get("active_run"),
-            latest_step=payload.get("latest_step"),
-            log_age_sec=payload.get("log_age_sec"),
-            done_runs=int(payload.get("done_runs", 0)),
-            total_runs=int(payload.get("total_runs", 0)),
-        )
+        return parse_remote_probe_output(raw)
     except Exception as exc:
-        return RemoteRunSnapshot(ok=False, error=str(exc).strip()[:240])
+        return RemoteRunSnapshot(ok=False, error=str(exc).strip()[:_SSH_ERROR_MAX_CHARS])
 
 
 def evaluate_watch_health(
@@ -246,62 +305,51 @@ def evaluate_watch_health(
     """Evaluate Vast API + SSH telemetry and return any actionable health/cost alerts."""
     alerts: list[WatchAlert] = []
 
-    if vast_info is not None and vast_info.status not in ("running", "loading"):
-        alerts.append(
-            WatchAlert(
-                WatchAlertKind.INSTANCE_DOWN,
-                f"Vast.ai instance {vast_info.instance_id} status is '{vast_info.status}' (not running).",
-            )
+    def _alert(kind: WatchAlertKind, message: str) -> None:
+        alerts.append(WatchAlert(kind=kind, message=message))
+
+    if vast_info is not None and not vast_info.is_healthy:
+        _alert(
+            WatchAlertKind.INSTANCE_DOWN,
+            f"Vast.ai instance {vast_info.instance_id} status is '{vast_info.status}' (not running).",
         )
 
     if ssh_snap is not None:
         if not ssh_snap.ok:
-            alerts.append(
-                WatchAlert(
-                    WatchAlertKind.SSH_UNREACHABLE,
-                    f"SSH probe failed: {ssh_snap.error}",
-                )
-            )
+            _alert(WatchAlertKind.SSH_UNREACHABLE, f"SSH probe failed: {ssh_snap.error}")
         else:
             if (
                 ssh_snap.active_run is not None
                 and ssh_snap.log_age_sec is not None
                 and ssh_snap.log_age_sec > stall_minutes * 60.0
             ):
-                alerts.append(
-                    WatchAlert(
-                        WatchAlertKind.JOB_STALLED,
-                        f"Run '{ssh_snap.active_run}' train.log stalled for "
-                        f"{ssh_snap.log_age_sec / 60.0:.1f} min (> {stall_minutes:.0f} min).",
-                    )
+                _alert(
+                    WatchAlertKind.JOB_STALLED,
+                    f"Run '{ssh_snap.active_run}' {TRAIN_LOG_FILENAME} stalled for "
+                    f"{ssh_snap.log_age_sec / 60.0:.1f} min (> {stall_minutes:.0f} min).",
                 )
             if ssh_snap.disk_free_gb is not None and ssh_snap.disk_free_gb < min_disk_gb:
-                alerts.append(
-                    WatchAlert(
-                        WatchAlertKind.LOW_DISK,
-                        f"Low remote disk space: {ssh_snap.disk_free_gb:.1f} GB free (< {min_disk_gb:.0f} GB).",
-                    )
+                _alert(
+                    WatchAlertKind.LOW_DISK,
+                    f"Low remote disk space: {ssh_snap.disk_free_gb:.1f} GB free (< {min_disk_gb:.0f} GB).",
                 )
             if expected_runs > 0 and ssh_snap.done_runs >= expected_runs:
-                alerts.append(
-                    WatchAlert(
-                        WatchAlertKind.ALL_DONE,
-                        f"All {ssh_snap.done_runs}/{expected_runs} target run(s) have completed (DONE).",
-                    )
+                _alert(
+                    WatchAlertKind.ALL_DONE,
+                    f"All {ssh_snap.done_runs}/{expected_runs} target run(s) have completed ({DONE_FILENAME}).",
                 )
 
-    is_running = vast_info is None or vast_info.status == "running"
+    is_running = vast_info is None or vast_info.is_running
     if is_running and consecutive_idle_checks >= idle_checks_threshold:
         dph_note = (
             f" at ${vast_info.dph_total:.2f}/hr"
             if (vast_info and vast_info.dph_total is not None)
             else ""
         )
-        alerts.append(
-            WatchAlert(
-                WatchAlertKind.IDLE_GPU_BURN,
-                f"GPU utilization < 5% for {consecutive_idle_checks} consecutive checks{dph_note}!",
-            )
+        _alert(
+            WatchAlertKind.IDLE_GPU_BURN,
+            f"GPU utilization < {IDLE_GPU_UTIL_PCT:.0f}% for {consecutive_idle_checks} "
+            f"consecutive checks{dph_note}!",
         )
 
     return alerts
@@ -326,8 +374,8 @@ def watch_vast_instance(
     *,
     instance_id: int | None = None,
     ssh_target: str | None = None,
-    ssh_port: int = 22,
-    remote_dir: str = "/workspace/rlvr-analysis",
+    ssh_port: int = DEFAULT_SSH_PORT,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
     interval_sec: int = 60,
     stall_minutes: float = 20.0,
     expected_runs: int = 0,
@@ -337,6 +385,7 @@ def watch_vast_instance(
 ) -> int:
     """Poll Vast.ai API and/or SSH from a local machine, alerting on downtime, hangs, or idle burn."""
     cfg = settings or EnvSettings()
+    api_key = cfg.vast_api_key_value
     eff_id = instance_id if instance_id is not None else cfg.vast_instance_id
     if eff_id is None and not ssh_target:
         raise ValueError(
@@ -346,16 +395,16 @@ def watch_vast_instance(
     consecutive_idle = 0
     while True:
         vast_info: VastInstanceInfo | None = None
-        if eff_id is not None and cfg.vast_api_key:
+        if eff_id is not None and api_key:
             try:
-                vast_info = fetch_vast_instance(eff_id, cfg.vast_api_key)
+                vast_info = fetch_vast_instance(eff_id, api_key)
             except Exception as exc:
                 logger.warning("Vast.ai API poll failed for instance %s: %s", eff_id, exc)
 
         eff_ssh = ssh_target
         eff_port = ssh_port
         if not eff_ssh and vast_info and vast_info.ssh_host and vast_info.ssh_port:
-            eff_ssh = f"root@{vast_info.ssh_host}"
+            eff_ssh = f"{VAST_SSH_USER}@{vast_info.ssh_host}"
             eff_port = vast_info.ssh_port
 
         ssh_snap = (
@@ -367,7 +416,7 @@ def watch_vast_instance(
             if (ssh_snap and ssh_snap.gpu_util is not None)
             else (vast_info.gpu_util if vast_info else None)
         )
-        if gpu_u is not None and gpu_u < 5.0:
+        if gpu_u is not None and gpu_u < IDLE_GPU_UTIL_PCT:
             consecutive_idle += 1
         else:
             consecutive_idle = 0
@@ -411,12 +460,12 @@ def watch_vast_instance(
                 alert.kind is WatchAlertKind.ALL_DONE
                 and auto_stop_on_done
                 and eff_id is not None
-                and cfg.vast_api_key
+                and api_key
             ):
-                stop_vast_instance(eff_id, cfg.vast_api_key)
+                stop_vast_instance(eff_id, api_key)
                 return 0
 
         if once:
             return 1 if any(a.kind is not WatchAlertKind.ALL_DONE for a in alerts) else 0
 
-        time.sleep(max(5, int(interval_sec)))
+        time.sleep(max(_MIN_POLL_INTERVAL_SEC, int(interval_sec)))

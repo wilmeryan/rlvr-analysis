@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import gzip
-import json
 import os
 import secrets
 import shlex
@@ -22,20 +21,41 @@ import hydra
 from omegaconf import DictConfig, OmegaConf
 
 from rlvr_analysis.config import (
-    CONFIGS_DIR,
-    ENDOFTEXT_TOKEN,
-    IM_END_TOKEN,
-    PASSTHROUGH_CHAT_TEMPLATE,
-    VERIFIER_FILE,
-    AlgoName,
+    AdapterPaths,
     EnvSettings,
-    PromptTemplate,
     RunPaths,
-    SyncMode,
     WorkspacePaths,
     get_logger,
     sync_hf_artifacts,
 )
+from rlvr_analysis.constants import (
+    CONFIGS_DIR,
+    DONE_MARKER_TEXT,
+    DR_GRPO_LOSS_AGG_MODE,
+    ENDOFTEXT_TOKEN,
+    GENERATION_CONFIG_FILENAME,
+    GRPO_ADV_ESTIMATOR,
+    HYDRA_CONFIG_NAME,
+    IM_END_TOKEN,
+    JSONL_GZ_SUFFIX,
+    MODEL_CONFIG_FILENAME,
+    PASSTHROUGH_CHAT_TEMPLATE,
+    STALL_EXIT_CODE,
+    TEXT_ENCODING,
+    TOKENIZER_CONFIG_FILENAME,
+    UNTRACKED_GIT_SHA,
+    VERIFIER_FILE,
+    VERL_RESUME_MODE_AUTO,
+    VERL_ROLLOUT_ENGINE,
+    VERL_TRAINER_MODULE,
+    WANDB_MILESTONE_TABLE_KEY,
+    AlgoName,
+    EnvVar,
+    PromptTemplate,
+    SyncMode,
+)
+from rlvr_analysis.data.verifiers import compute_score
+from rlvr_analysis.io_utils import list_rollout_files, read_json_or_empty, write_json
 from rlvr_analysis.train.init_lora import validate_lora_targets
 from rlvr_analysis.train.telemetry import (
     archive_and_prune_checkpoints,
@@ -45,6 +65,23 @@ from rlvr_analysis.train.telemetry import (
 )
 
 logger = get_logger(__name__)
+
+# HuggingFace tokenizer / generation config keys patched in the `verl` model view
+_CHAT_TEMPLATE_KEY = "chat_template"
+_ADDED_TOKENS_DECODER_KEY = "added_tokens_decoder"
+_TOKEN_CONTENT_KEY = "content"
+_EOS_TOKEN_ID_KEY = "eos_token_id"
+_VERL_LOGGERS_CONSOLE = "['console']"
+_VERL_LOGGERS_CONSOLE_WANDB = "['console','wandb']"
+_GZIP_COMPRESS_LEVEL = 6
+
+
+def _write_view_json(dst: Path, payload: dict[str, Any], src: Path) -> None:
+    """Materialize a patched JSON config in the view dir (replacing any stale symlink)."""
+    if dst.is_symlink():
+        dst.unlink()
+    if payload or src.exists():
+        write_json(dst, payload)
 
 
 def prepare_verl_model_dir(
@@ -65,7 +102,7 @@ def prepare_verl_model_dir(
     def _find_special_id(tok_decoder: Any, token_str: str) -> int | None:
         if isinstance(tok_decoder, dict):
             for tid_str, meta in tok_decoder.items():
-                if isinstance(meta, dict) and meta.get("content") == token_str:
+                if isinstance(meta, dict) and meta.get(_TOKEN_CONTENT_KEY) == token_str:
                     try:
                         return int(tid_str)
                     except ValueError:
@@ -76,7 +113,7 @@ def prepare_verl_model_dir(
     view_dir = (view_root / f"{slug}__{tpl}").resolve()
     view_dir.mkdir(parents=True, exist_ok=True)
 
-    patched_names = {"generation_config.json", "tokenizer_config.json"}
+    patched_names = {GENERATION_CONFIG_FILENAME, TOKENIZER_CONFIG_FILENAME}
     for item in src_dir.iterdir():
         if item.name in patched_names:
             continue
@@ -90,31 +127,20 @@ def prepare_verl_model_dir(
             shutil.rmtree(dst)
         dst.symlink_to(target)
 
-    tok_src = src_dir / "tokenizer_config.json"
-    tok_cfg: dict[str, Any] = (
-        json.loads(tok_src.read_text(encoding="utf-8")) if tok_src.exists() else {}
-    )
+    tok_src = src_dir / TOKENIZER_CONFIG_FILENAME
+    tok_cfg = read_json_or_empty(tok_src)
     if tpl in (PromptTemplate.NO_TEMPLATE, PromptTemplate.R1_THINK):
-        tok_cfg["chat_template"] = PASSTHROUGH_CHAT_TEMPLATE
-    tok_dst = view_dir / "tokenizer_config.json"
-    if tok_dst.is_symlink():
-        tok_dst.unlink()
-    if tok_cfg or tok_src.exists():
-        tok_dst.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
+        tok_cfg[_CHAT_TEMPLATE_KEY] = PASSTHROUGH_CHAT_TEMPLATE
+    _write_view_json(view_dir / TOKENIZER_CONFIG_FILENAME, tok_cfg, tok_src)
 
-    cfg_src = src_dir / "config.json"
-    model_cfg: dict[str, Any] = (
-        json.loads(cfg_src.read_text(encoding="utf-8")) if cfg_src.exists() else {}
-    )
-    gen_src = src_dir / "generation_config.json"
-    gen_cfg: dict[str, Any] = (
-        json.loads(gen_src.read_text(encoding="utf-8")) if gen_src.exists() else {}
-    )
+    model_cfg = read_json_or_empty(src_dir / MODEL_CONFIG_FILENAME)
+    gen_src = src_dir / GENERATION_CONFIG_FILENAME
+    gen_cfg = read_json_or_empty(gen_src)
 
-    decoder = tok_cfg.get("added_tokens_decoder", {})
+    decoder = tok_cfg.get(_ADDED_TOKENS_DECODER_KEY, {})
     im_end_id = _find_special_id(decoder, IM_END_TOKEN)
     eot_id = _find_special_id(decoder, ENDOFTEXT_TOKEN)
-    raw_existing = gen_cfg.get("eos_token_id", model_cfg.get("eos_token_id"))
+    raw_existing = gen_cfg.get(_EOS_TOKEN_ID_KEY, model_cfg.get(_EOS_TOKEN_ID_KEY))
     existing_ids: list[int] = []
     if isinstance(raw_existing, int):
         existing_ids.append(raw_existing)
@@ -122,17 +148,12 @@ def prepare_verl_model_dir(
         existing_ids.extend(int(x) for x in raw_existing if isinstance(x, int))
 
     eos_ids: list[int] = []
-    for tid in [im_end_id, *existing_ids, eot_id]:
+    for tid in [*existing_ids, eot_id, im_end_id]:
         if tid is not None and tid not in eos_ids:
             eos_ids.append(tid)
     if eos_ids:
-        gen_cfg["eos_token_id"] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
-
-    gen_dst = view_dir / "generation_config.json"
-    if gen_dst.is_symlink():
-        gen_dst.unlink()
-    if gen_cfg or gen_src.exists():
-        gen_dst.write_text(json.dumps(gen_cfg, indent=2) + "\n", encoding="utf-8")
+        gen_cfg[_EOS_TOKEN_ID_KEY] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
+    _write_view_json(view_dir / GENERATION_CONFIG_FILENAME, gen_cfg, gen_src)
 
     return view_dir
 
@@ -141,13 +162,16 @@ def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
     """Hard-fail before spending GPU credits if any locked Post 1 invariant is violated."""
     if str(cfg.algo.name) != AlgoName.DR_GRPO.value:
         raise ValueError(f"launch_verl.py expects algo={AlgoName.DR_GRPO}, got '{cfg.algo.name}'.")
-    if cfg.algo.adv_estimator != "grpo":
-        raise ValueError(f"adv_estimator must be 'grpo', got '{cfg.algo.adv_estimator}'.")
+    if cfg.algo.adv_estimator != GRPO_ADV_ESTIMATOR:
+        raise ValueError(
+            f"adv_estimator must be '{GRPO_ADV_ESTIMATOR}', got '{cfg.algo.adv_estimator}'."
+        )
     if bool(cfg.algo.norm_adv_by_std_in_grpo):
         raise ValueError("Dr. GRPO invariant violated: norm_adv_by_std_in_grpo must be False.")
-    if cfg.algo.loss_agg_mode != "seq-mean-token-sum-norm":
+    if cfg.algo.loss_agg_mode != DR_GRPO_LOSS_AGG_MODE:
         raise ValueError(
-            f"Dr. GRPO invariant violated: loss_agg_mode must be 'seq-mean-token-sum-norm', got '{cfg.algo.loss_agg_mode}'."
+            f"Dr. GRPO invariant violated: loss_agg_mode must be '{DR_GRPO_LOSS_AGG_MODE}', "
+            f"got '{cfg.algo.loss_agg_mode}'."
         )
     if int(cfg.algo.loss_scale_factor) != int(cfg.model.max_response_tokens):
         raise ValueError(
@@ -163,11 +187,11 @@ def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
 
 def get_or_create_wandb_id(run_dir: Path | RunPaths) -> str:
     """Persist a stable W&B run ID so Vast.ai auto-resume continues the exact same W&B run."""
-    paths = run_dir if isinstance(run_dir, RunPaths) else RunPaths(run_dir)
+    paths = RunPaths.coerce(run_dir)
     if paths.wandb_id_file.exists():
-        return paths.wandb_id_file.read_text(encoding="utf-8").strip()
+        return paths.wandb_id_file.read_text(encoding=TEXT_ENCODING).strip()
     run_id = secrets.token_hex(4)
-    paths.wandb_id_file.write_text(run_id + "\n", encoding="utf-8")
+    paths.wandb_id_file.write_text(run_id + "\n", encoding=TEXT_ENCODING)
     return run_id
 
 
@@ -180,7 +204,7 @@ def build_verl_command(
     """Translate resolved Hydra config into exact `python -m verl.trainer.main_ppo` CLI args + env."""
     assert_dr_grpo_invariants(cfg)
 
-    paths = run_dir if isinstance(run_dir, RunPaths) else RunPaths(run_dir)
+    paths = RunPaths.coerce(run_dir)
     settings = env_settings or EnvSettings()
     effective_model_path = (
         str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
@@ -189,86 +213,88 @@ def build_verl_command(
     prompts_per_step = int(cfg.algo.prompts_per_step)
     target_modules_str = "[" + ",".join(str(m) for m in cfg.lora.target_modules) + "]"
     use_wandb = bool(cfg.logging.use_wandb)
-    logger_list = "['console','wandb']" if use_wandb else "['console']"
-    wandb_project = settings.resolve_wandb_project(cfg.logging.get("wandb_project"))
+    wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
 
+    verl_overrides: dict[str, Any] = {
+        # Data
+        "data.train_files": cfg.task.train_file,
+        "data.val_files": cfg.task.val_file,
+        "data.train_batch_size": prompts_per_step,
+        "data.max_prompt_length": cfg.model.max_prompt_tokens,
+        "data.max_response_length": cfg.model.max_response_tokens,
+        "data.filter_overlong_prompts": True,
+        "data.truncation": "error",
+        "data.seed": cfg.seed,
+        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False)
+        "actor_rollout_ref.model.path": effective_model_path,
+        "actor_rollout_ref.model.lora_rank": cfg.lora.rank,
+        "actor_rollout_ref.model.lora_alpha": cfg.lora.alpha,
+        "actor_rollout_ref.model.target_modules": target_modules_str,
+        "actor_rollout_ref.model.lora_adapter_path": cfg.lora.init_adapter_dir,
+        "actor_rollout_ref.model.lora.merge": cfg.lora.merge,
+        "actor_rollout_ref.model.enable_gradient_checkpointing": cfg.infra.gradient_checkpointing,
+        # Unbiased Dr. GRPO objective
+        "algorithm.adv_estimator": cfg.algo.adv_estimator,
+        "algorithm.norm_adv_by_std_in_grpo": cfg.algo.norm_adv_by_std_in_grpo,
+        "actor_rollout_ref.actor.loss_agg_mode": cfg.algo.loss_agg_mode,
+        "actor_rollout_ref.actor.loss_scale_factor": cfg.algo.loss_scale_factor,
+        "actor_rollout_ref.actor.use_kl_loss": cfg.algo.use_kl_loss,
+        "actor_rollout_ref.actor.kl_loss_coef": cfg.algo.kl_loss_coef,
+        "actor_rollout_ref.actor.ppo_epochs": cfg.algo.ppo_epochs,
+        "actor_rollout_ref.actor.clip_ratio": cfg.algo.clip_ratio,
+        "actor_rollout_ref.actor.ppo_mini_batch_size": prompts_per_step,
+        "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": cfg.infra.ppo_micro_batch_size_per_gpu,
+        # Optimizer
+        "actor_rollout_ref.actor.optim.lr": cfg.algo.lr,
+        "actor_rollout_ref.actor.optim.lr_warmup_steps": cfg.algo.warmup_steps,
+        "actor_rollout_ref.actor.optim.weight_decay": cfg.algo.weight_decay,
+        "actor_rollout_ref.actor.grad_clip": cfg.algo.grad_clip,
+        "actor_rollout_ref.actor.fsdp_config.param_offload": cfg.infra.param_offload,
+        "actor_rollout_ref.actor.fsdp_config.optimizer_offload": cfg.infra.optimizer_offload,
+        # vLLM rollout engine + sampler-learner KL telemetry
+        "actor_rollout_ref.rollout.name": VERL_ROLLOUT_ENGINE,
+        "actor_rollout_ref.rollout.n": cfg.algo.group_size,
+        "actor_rollout_ref.rollout.temperature": cfg.algo.temperature,
+        "actor_rollout_ref.rollout.top_p": cfg.algo.top_p,
+        "actor_rollout_ref.rollout.calculate_log_probs": cfg.algo.calculate_log_probs,
+        "actor_rollout_ref.rollout.tensor_model_parallel_size": cfg.infra.tensor_model_parallel_size,
+        "actor_rollout_ref.rollout.gpu_memory_utilization": cfg.infra.vllm_gpu_memory_utilization,
+        "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": cfg.infra.log_prob_micro_batch_size_per_gpu,
+        "actor_rollout_ref.rollout.val_kwargs.do_sample": True,
+        "actor_rollout_ref.rollout.val_kwargs.temperature": cfg.eval.temperature,
+        "actor_rollout_ref.rollout.val_kwargs.top_p": cfg.eval.top_p,
+        "actor_rollout_ref.rollout.val_kwargs.n": cfg.eval.n_samples,
+        # Custom binary 0/1 rule verifier
+        "custom_reward_function.path": VERIFIER_FILE,
+        "custom_reward_function.name": compute_score.__name__,
+        # Trainer, logging, checkpoints & rollout archiving
+        "trainer.nnodes": cfg.infra.nnodes,
+        "trainer.n_gpus_per_node": cfg.infra.n_gpus_per_node,
+        "trainer.total_training_steps": cfg.task.total_steps,
+        "trainer.test_freq": cfg.task.eval_freq,
+        "trainer.save_freq": cfg.task.save_freq,
+        "trainer.val_before_train": True,
+        "trainer.resume_mode": cfg.infra.resume_mode,
+        "trainer.default_local_dir": paths.checkpoints_dir,
+        "trainer.rollout_data_dir": paths.rollouts_train_dir,
+        "trainer.validation_data_dir": paths.rollouts_eval_dir,
+        "trainer.logger": _VERL_LOGGERS_CONSOLE_WANDB if use_wandb else _VERL_LOGGERS_CONSOLE,
+        "trainer.project_name": wandb_project,
+        "trainer.experiment_name": cfg.exp_name,
+    }
     cmd = [
         sys.executable,
         "-m",
-        "verl.trainer.main_ppo",
-        # Data
-        f"data.train_files={cfg.task.train_file}",
-        f"data.val_files={cfg.task.val_file}",
-        f"data.train_batch_size={prompts_per_step}",
-        f"data.max_prompt_length={cfg.model.max_prompt_tokens}",
-        f"data.max_response_length={cfg.model.max_response_tokens}",
-        "data.filter_overlong_prompts=True",
-        "data.truncation=error",
-        f"data.seed={cfg.seed}",
-        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False)
-        f"actor_rollout_ref.model.path={effective_model_path}",
-        f"actor_rollout_ref.model.lora_rank={cfg.lora.rank}",
-        f"actor_rollout_ref.model.lora_alpha={cfg.lora.alpha}",
-        f"actor_rollout_ref.model.target_modules={target_modules_str}",
-        f"actor_rollout_ref.model.lora_adapter_path={cfg.lora.init_adapter_dir}",
-        f"actor_rollout_ref.model.lora.merge={cfg.lora.merge}",
-        f"actor_rollout_ref.model.enable_gradient_checkpointing={cfg.infra.gradient_checkpointing}",
-        # Unbiased Dr. GRPO objective
-        f"algorithm.adv_estimator={cfg.algo.adv_estimator}",
-        f"algorithm.norm_adv_by_std_in_grpo={cfg.algo.norm_adv_by_std_in_grpo}",
-        f"actor_rollout_ref.actor.loss_agg_mode={cfg.algo.loss_agg_mode}",
-        f"actor_rollout_ref.actor.loss_scale_factor={cfg.algo.loss_scale_factor}",
-        f"actor_rollout_ref.actor.use_kl_loss={cfg.algo.use_kl_loss}",
-        f"actor_rollout_ref.actor.kl_loss_coef={cfg.algo.kl_loss_coef}",
-        f"actor_rollout_ref.actor.ppo_epochs={cfg.algo.ppo_epochs}",
-        f"actor_rollout_ref.actor.clip_ratio={cfg.algo.clip_ratio}",
-        f"actor_rollout_ref.actor.ppo_mini_batch_size={prompts_per_step}",
-        f"actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu={cfg.infra.ppo_micro_batch_size_per_gpu}",
-        # Optimizer
-        f"actor_rollout_ref.actor.optim.lr={cfg.algo.lr}",
-        f"actor_rollout_ref.actor.optim.lr_warmup_steps={cfg.algo.warmup_steps}",
-        f"actor_rollout_ref.actor.optim.weight_decay={cfg.algo.weight_decay}",
-        f"actor_rollout_ref.actor.grad_clip={cfg.algo.grad_clip}",
-        f"actor_rollout_ref.actor.fsdp_config.param_offload={cfg.infra.param_offload}",
-        f"actor_rollout_ref.actor.fsdp_config.optimizer_offload={cfg.infra.optimizer_offload}",
-        # vLLM rollout engine + sampler-learner KL telemetry
-        "actor_rollout_ref.rollout.name=vllm",
-        f"actor_rollout_ref.rollout.n={cfg.algo.group_size}",
-        f"actor_rollout_ref.rollout.temperature={cfg.algo.temperature}",
-        f"actor_rollout_ref.rollout.top_p={cfg.algo.top_p}",
-        f"actor_rollout_ref.rollout.calculate_log_probs={cfg.algo.calculate_log_probs}",
-        f"actor_rollout_ref.rollout.tensor_model_parallel_size={cfg.infra.tensor_model_parallel_size}",
-        f"actor_rollout_ref.rollout.gpu_memory_utilization={cfg.infra.vllm_gpu_memory_utilization}",
-        f"actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu={cfg.infra.log_prob_micro_batch_size_per_gpu}",
-        "actor_rollout_ref.rollout.val_kwargs.do_sample=True",
-        f"actor_rollout_ref.rollout.val_kwargs.temperature={cfg.eval.temperature}",
-        f"actor_rollout_ref.rollout.val_kwargs.top_p={cfg.eval.top_p}",
-        f"actor_rollout_ref.rollout.val_kwargs.n={cfg.eval.n_samples}",
-        # Custom binary 0/1 rule verifier
-        f"custom_reward_function.path={VERIFIER_FILE}",
-        "custom_reward_function.name=compute_score",
-        # Trainer, logging, checkpoints & rollout archiving
-        f"trainer.nnodes={cfg.infra.nnodes}",
-        f"trainer.n_gpus_per_node={cfg.infra.n_gpus_per_node}",
-        f"trainer.total_training_steps={cfg.task.total_steps}",
-        f"trainer.test_freq={cfg.task.eval_freq}",
-        f"trainer.save_freq={cfg.task.save_freq}",
-        "trainer.val_before_train=True",
-        f"trainer.resume_mode={cfg.infra.resume_mode}",
-        f"trainer.default_local_dir={paths.checkpoints_dir}",
-        f"trainer.rollout_data_dir={paths.rollouts_train_dir}",
-        f"trainer.validation_data_dir={paths.rollouts_eval_dir}",
-        f"trainer.logger={logger_list}",
-        f"trainer.project_name={wandb_project}",
-        f"trainer.experiment_name={cfg.exp_name}",
+        VERL_TRAINER_MODULE,
+        *(f"{key}={value}" for key, value in verl_overrides.items()),
     ]
 
     env_updates = (
         settings.build_wandb_env(
             exp_group=str(cfg.exp_group),
             tags=[str(t) for t in cfg.logging.tags],
-            cfg_project=cfg.logging.get("wandb_project"),
-            cfg_entity=cfg.logging.get("wandb_entity"),
+            cfg_project=wandb_project,
+            cfg_entity=wandb_entity,
         )
         if use_wandb
         else {}
@@ -284,16 +310,15 @@ def compress_train_rollouts(
     if not rollout_dir.exists():
         return 0
 
-    def _step_key(p: Path) -> tuple[int, str]:
-        digits = "".join(ch for ch in p.stem if ch.isdigit())
-        return (int(digits) if digits else 0, p.name)
-
-    files = sorted(rollout_dir.glob("*.jsonl"), key=_step_key)
+    files = list_rollout_files(rollout_dir, include_gzipped=False)
     targets = files[:-1] if keep_newest_uncompressed else files
     compressed = 0
     for jsonl in targets:
-        gz_path = jsonl.with_suffix(".jsonl.gz")
-        with jsonl.open("rb") as src, gzip.open(gz_path, "wb", compresslevel=6) as dst:
+        gz_path = jsonl.with_suffix(JSONL_GZ_SUFFIX)
+        with (
+            jsonl.open("rb") as src,
+            gzip.open(gz_path, "wb", compresslevel=_GZIP_COMPRESS_LEVEL) as dst,
+        ):
             shutil.copyfileobj(src, dst)
         jsonl.unlink()
         compressed += 1
@@ -390,7 +415,7 @@ def _run_with_tee_and_watcher(
     watcher.start()
     rc = 1
     try:
-        with paths.train_log_file.open("a", encoding="utf-8") as log_fh:
+        with paths.train_log_file.open("a", encoding=TEXT_ENCODING) as log_fh:
             proc = subprocess.Popen(
                 cmd,
                 env=env,
@@ -476,7 +501,7 @@ def run_verl_with_resilience(
     return 1
 
 
-@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     ws = WorkspacePaths.from_config(cfg)
     paths = ws.run(str(cfg.exp_name))
@@ -504,15 +529,17 @@ def main(cfg: DictConfig) -> None:
     )
 
     paths.root.mkdir(parents=True, exist_ok=True)
-    paths.config_resolved_file.write_text(OmegaConf.to_yaml(cfg, resolve=True), encoding="utf-8")
+    paths.config_resolved_file.write_text(
+        OmegaConf.to_yaml(cfg, resolve=True), encoding=TEXT_ENCODING
+    )
     try:
         git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     except Exception:
-        git_sha = "untracked"
-    paths.git_commit_file.write_text(git_sha + "\n", encoding="utf-8")
+        git_sha = UNTRACKED_GIT_SHA
+    paths.git_commit_file.write_text(git_sha + "\n", encoding=TEXT_ENCODING)
 
     init_adapter = Path(str(cfg.lora.init_adapter_dir))
-    if not (init_adapter / "adapter_model.safetensors").exists():
+    if not AdapterPaths(root=init_adapter).has_weights():
         raise FileNotFoundError(
             f"Missing Step-0 A_0 adapter at {init_adapter}. Run `make init-lora` first."
         )
@@ -522,7 +549,7 @@ def main(cfg: DictConfig) -> None:
     wandb_run_id: str | None = None
     if bool(cfg.logging.use_wandb):
         wandb_run_id = get_or_create_wandb_id(paths)
-        env_updates["WANDB_RUN_ID"] = wandb_run_id
+        env_updates[EnvVar.WANDB_RUN_ID.value] = wandb_run_id
 
     env = settings.build_subprocess_env(env_updates)
     milestones = {int(s) for s in cfg.task.milestone_steps}
@@ -548,7 +575,7 @@ def main(cfg: DictConfig) -> None:
             env=env,
             paths=paths,
             milestones=milestones,
-            allow_auto_resume=(str(cfg.infra.resume_mode) == "auto"),
+            allow_auto_resume=(str(cfg.infra.resume_mode) == VERL_RESUME_MODE_AUTO),
             max_retries=settings.max_auto_retries,
             group_size=int(cfg.algo.group_size),
             stall_timeout_sec=stall_sec,
@@ -557,7 +584,9 @@ def main(cfg: DictConfig) -> None:
             stop_ray_on_stall=True,
         )
     except (TimeoutError, subprocess.CalledProcessError) as exc:
-        exit_code = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 124
+        exit_code = (
+            exc.returncode if isinstance(exc, subprocess.CalledProcessError) else STALL_EXIT_CODE
+        )
         raise
     finally:
         n_gz = compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=False)
@@ -580,20 +609,21 @@ def main(cfg: DictConfig) -> None:
             is_final=(exit_code == 0),
         )
         if exit_code == 0:
-            paths.done_file.write_text("ok\n", encoding="utf-8")
+            paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
             if bool(cfg.logging.use_wandb) and bool(cfg.eval.get("log_wandb_table", True)):
                 with contextlib.suppress(Exception):
                     table_rows = collect_verl_eval_table_rows(
                         paths.rollouts_eval_dir, milestone_steps=milestones
                     )
+                    wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
                     log_eval_table_to_wandb(
                         table_rows,
-                        project=settings.resolve_wandb_project(cfg.logging.get("wandb_project")),
-                        entity=settings.resolve_wandb_entity(cfg.logging.get("wandb_entity")),
+                        project=wandb_project,
+                        entity=wandb_entity,
                         name=str(cfg.exp_name),
                         group=str(cfg.exp_group),
                         tags=[str(t) for t in cfg.logging.tags],
-                        table_key="eval/milestone_rollout_samples",
+                        table_key=WANDB_MILESTONE_TABLE_KEY,
                         run_id=wandb_run_id,
                     )
         try:

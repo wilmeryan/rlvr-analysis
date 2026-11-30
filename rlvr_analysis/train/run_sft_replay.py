@@ -11,9 +11,6 @@ Implements Sheng et al. (arXiv:2611.33102) MLE replay:
 
 from __future__ import annotations
 
-import contextlib
-import gzip
-import json
 import re
 import shutil
 from pathlib import Path
@@ -23,25 +20,45 @@ import hydra
 import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 
-from rlvr_analysis.config import (
+from rlvr_analysis.config import EnvSettings, WorkspacePaths, get_logger, optional_path
+from rlvr_analysis.constants import (
     CONFIGS_DIR,
+    DONE_MARKER_TEXT,
     ENDOFTEXT_TOKEN,
+    HYDRA_CONFIG_NAME,
     IM_END_TOKEN,
     IM_START_TOKEN,
-    EnvSettings,
+    PROMPT_TEXT_COLUMN,
+    SFT_IGNORE_LABEL_ID,
+    TEXT_ENCODING,
+    WANDB_SFT_EPOCH_KEY,
+    WANDB_SFT_GRAD_NORM_KEY,
+    WANDB_SFT_LOSS_KEY,
+    WANDB_TAG_SFT_REPLAY,
+    ChatRole,
     PromptTemplate,
     ReplayMode,
-    WorkspacePaths,
-    get_logger,
+)
+from rlvr_analysis.data.templates import render_chatml_prompt
+from rlvr_analysis.io_utils import iter_jsonl, list_rollout_files, rollout_file_step, write_jsonl
+from rlvr_analysis.schemas import (
+    ReplayRecord,
+    SftStepMetrics,
+    rollout_completion,
+    rollout_prompt,
+    rollout_score,
+    rollout_step,
 )
 from rlvr_analysis.train.telemetry import append_lora_stats_if_missing
 
 logger = get_logger(__name__)
 
 _STRIPPED_CHATML_RE = re.compile(
-    r"^system\n(?P<sys>.*?)\nuser\n(?P<usr>.*)\nassistant\s*$",
+    rf"^{ChatRole.SYSTEM}\n(?P<sys>.*?)\n{ChatRole.USER}\n(?P<usr>.*)\n{ChatRole.ASSISTANT}\s*$",
     flags=re.DOTALL,
 )
+_GPU_DEVICE = "cuda"
+_CPU_DEVICE = "cpu"
 
 
 def strip_chatml_special_tokens(text: str) -> str:
@@ -53,8 +70,10 @@ def build_prompt_lookup(train_parquet_path: Path | None) -> dict[str, str]:
     """Map stripped prompt strings back to exact `prompt_text` from the training Parquet."""
     if train_parquet_path is None or not train_parquet_path.exists():
         return {}
-    df = pd.read_parquet(train_parquet_path, columns=["prompt_text"])
-    return {strip_chatml_special_tokens(str(p)).strip(): str(p) for p in df["prompt_text"].tolist()}
+    df = pd.read_parquet(train_parquet_path, columns=[PROMPT_TEXT_COLUMN])
+    return {
+        strip_chatml_special_tokens(str(p)).strip(): str(p) for p in df[PROMPT_TEXT_COLUMN].tolist()
+    }
 
 
 def restore_prompt_special_tokens(
@@ -73,11 +92,7 @@ def restore_prompt_special_tokens(
     if tpl is PromptTemplate.QWEN_MATH:
         m = _STRIPPED_CHATML_RE.match(raw_prompt.strip())
         if m:
-            return (
-                f"{IM_START_TOKEN}system\n{m.group('sys')}{IM_END_TOKEN}\n"
-                f"{IM_START_TOKEN}user\n{m.group('usr')}{IM_END_TOKEN}\n"
-                f"{IM_START_TOKEN}assistant\n"
-            )
+            return render_chatml_prompt(system=m.group("sys"), user=m.group("usr"))
     return raw_prompt
 
 
@@ -94,14 +109,31 @@ def _clean_completion_trailing_eos(text: str) -> str:
 
 
 def _resolve_completion_eos_id(tokenizer: Any, template: PromptTemplate | str) -> int:
-    if PromptTemplate(template) is PromptTemplate.QWEN_MATH and hasattr(
-        tokenizer, "convert_tokens_to_ids"
-    ):
-        im_end_id = tokenizer.convert_tokens_to_ids(IM_END_TOKEN)
-        unk_id = getattr(tokenizer, "unk_token_id", None)
-        if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id != unk_id:
-            return im_end_id
+    """Return the model tokenizer's native EOS token ID for SFT completion targets.
+
+    Always uses `tokenizer.eos_token_id` (not `<|im_end|>` on Base models): in `Qwen3-*-Base`,
+    the `<|im_end|>` row of `lm_head` was never trained and is collapsed onto ~1.5% of the
+    vocabulary, so with `lm_head` frozen the model cannot learn to emit it, whereas RL rollouts
+    terminate on `<|endoftext|>`. Chat/Instruct tokenizers already set `eos_token_id` to
+    `<|im_end|>`, so this handles both Base and Chat models cleanly.
+    """
+    PromptTemplate(template)
+    if tokenizer.eos_token_id is None:
+        raise ValueError("Tokenizer has no eos_token_id; cannot construct SFT completion targets.")
     return int(tokenizer.eos_token_id)
+
+
+def build_sft_token_example(
+    prompt_ids: list[int],
+    completion_ids: list[int],
+    eos_id: int,
+    max_len: int,
+) -> tuple[list[int], list[int]]:
+    """Build `(input_ids, labels)` for MLE replay: loss on completion + EOS only, prompt masked."""
+    target_ids = [*completion_ids, eos_id]
+    input_ids = (prompt_ids + target_ids)[:max_len]
+    labels = ([SFT_IGNORE_LABEL_ID] * len(prompt_ids) + target_ids)[:max_len]
+    return input_ids, labels
 
 
 def load_rollout_steps(
@@ -113,22 +145,18 @@ def load_rollout_steps(
     window_steps: int = 16,
     template: PromptTemplate | str = PromptTemplate.QWEN_MATH,
     prompt_lookup: dict[str, str] | None = None,
-) -> list[tuple[int, list[dict]]]:
+) -> list[tuple[int, list[ReplayRecord]]]:
     """Load archived training rollouts grouped chronologically as `[(rl_step, records), ...]`."""
     replay_mode = ReplayMode(mode)
     tpl = PromptTemplate(template)
 
-    def _file_step(path: Path, fallback: int = 0) -> int:
-        stem = path.name.replace(".jsonl.gz", "").replace(".jsonl", "")
-        digits = "".join(ch for ch in stem if ch.isdigit())
-        return int(digits) if digits else fallback
-
-    files = sorted(
-        list(rollout_dir.glob("*.jsonl.gz")) + list(rollout_dir.glob("*.jsonl")),
-        key=lambda p: (_file_step(p), p.name),
-    )
+    files = list_rollout_files(rollout_dir)
     if not files:
         raise FileNotFoundError(f"No rollout JSONL files found in {rollout_dir}")
+
+    def _file_step(path: Path, fallback: int) -> int:
+        step = rollout_file_step(path)
+        return step if step is not None else fallback
 
     if start_step is None and end_step is None:
         if replay_mode is ReplayMode.LAST_BATCH:
@@ -145,34 +173,29 @@ def load_rollout_steps(
             and (end_step is None or _file_step(path, idx) <= int(end_step))
         ]
 
-    step_batches: list[tuple[int, list[dict]]] = []
+    step_batches: list[tuple[int, list[ReplayRecord]]] = []
     for idx, path in enumerate(selected, 1):
         step = _file_step(path, fallback=idx)
-        batch_records: list[dict] = []
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if "step" in rec:
-                    with contextlib.suppress(TypeError, ValueError):
-                        step = int(rec["step"])
-                score = float(rec.get("score", rec.get("reward", 0.0)))
-                if filter_positive_only and score <= 0.0:
-                    continue
-                prompt = rec.get("input", rec.get("prompt", ""))
-                completion = rec.get("output", rec.get("completion", ""))
-                if prompt and completion:
-                    batch_records.append(
-                        {
-                            "prompt": restore_prompt_special_tokens(
-                                str(prompt), template=tpl, lookup=prompt_lookup
-                            ),
-                            "completion": _clean_completion_trailing_eos(str(completion)),
-                            "score": score,
-                        }
+        batch_records: list[ReplayRecord] = []
+        for rec in iter_jsonl(path):
+            rec_step = rollout_step(rec)
+            if rec_step is not None:
+                step = rec_step
+            score = rollout_score(rec)
+            if filter_positive_only and score <= 0.0:
+                continue
+            prompt = rollout_prompt(rec)
+            completion = rollout_completion(rec)
+            if prompt and completion:
+                batch_records.append(
+                    ReplayRecord(
+                        prompt=restore_prompt_special_tokens(
+                            prompt, template=tpl, lookup=prompt_lookup
+                        ),
+                        completion=_clean_completion_trailing_eos(completion),
+                        score=score,
                     )
+                )
         if batch_records:
             step_batches.append((step, batch_records))
 
@@ -188,8 +211,8 @@ def load_rollout_records(
     window_steps: int = 16,
     template: PromptTemplate | str = PromptTemplate.QWEN_MATH,
     prompt_lookup: dict[str, str] | None = None,
-) -> list[dict]:
-    """Load archived training rollouts as a flat list of `{prompt, completion, score}` dicts."""
+) -> list[ReplayRecord]:
+    """Load archived training rollouts as a flat list of `ReplayRecord`s."""
     step_batches = load_rollout_steps(
         rollout_dir=rollout_dir,
         mode=mode,
@@ -203,7 +226,7 @@ def load_rollout_records(
     return [rec for _, batch in step_batches for rec in batch]
 
 
-@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     settings = EnvSettings()
     settings.apply_runtime_env(create_cache_dirs=True)
@@ -215,10 +238,7 @@ def main(cfg: DictConfig) -> None:
     replay_mode = ReplayMode(cfg.algo.mode)
     tpl = PromptTemplate(cfg.task.get("template", PromptTemplate.QWEN_MATH))
     window_steps = int(cfg.algo.get("window_steps", 16))
-    train_file_cfg = cfg.task.get("train_file")
-    prompt_lookup = build_prompt_lookup(
-        Path(str(train_file_cfg)) if train_file_cfg is not None else None
-    )
+    prompt_lookup = build_prompt_lookup(optional_path(cfg.task.get("train_file")))
 
     src_rollouts_dir = ws.run(str(cfg.algo.source_run)).rollouts_train_dir
     step_batches = load_rollout_steps(
@@ -242,7 +262,9 @@ def main(cfg: DictConfig) -> None:
 
     paths = ws.run(str(cfg.exp_name))
     paths.root.mkdir(parents=True, exist_ok=True)
-    paths.config_resolved_file.write_text(OmegaConf.to_yaml(cfg, resolve=True), encoding="utf-8")
+    paths.config_resolved_file.write_text(
+        OmegaConf.to_yaml(cfg, resolve=True), encoding=TEXT_ENCODING
+    )
 
     init_adapter = Path(str(cfg.lora.init_adapter_dir))
     if not paths.step0_dir.exists():
@@ -253,10 +275,13 @@ def main(cfg: DictConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
     completion_eos_id = _resolve_completion_eos_id(tokenizer, tpl)
 
+    device = _GPU_DEVICE if torch.cuda.is_available() else _CPU_DEVICE
+    if device == _CPU_DEVICE:
+        logger.warning("CUDA unavailable; running SFT replay on CPU (smoke / unit tests only).")
     base = AutoModelForCausalLM.from_pretrained(
         cfg.model.hf_path,
         torch_dtype=torch.bfloat16,
-        device_map="cuda",
+        device_map=device,
     )
     base.gradient_checkpointing_enable()
 
@@ -274,12 +299,17 @@ def main(cfg: DictConfig) -> None:
     if bool(cfg.logging.use_wandb):
         import wandb
 
+        wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
         wandb_run = wandb.init(
-            project=settings.resolve_wandb_project(cfg.logging.get("wandb_project")),
-            entity=settings.resolve_wandb_entity(cfg.logging.get("wandb_entity")),
+            project=wandb_project,
+            entity=wandb_entity,
             group=str(cfg.exp_group),
             name=str(cfg.exp_name),
-            tags=[*[str(t) for t in cfg.logging.tags], "sft_replay", f"mode_{replay_mode}"],
+            tags=[
+                *[str(t) for t in cfg.logging.tags],
+                WANDB_TAG_SFT_REPLAY,
+                f"mode_{replay_mode}",
+            ],
             config=cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True)),
         )
 
@@ -287,36 +317,39 @@ def main(cfg: DictConfig) -> None:
     max_len = int(cfg.algo.max_seq_len)
     grad_clip = float(cfg.algo.grad_clip)
     milestones = {int(s) for s in cfg.task.get("milestone_steps", [])}
-    metrics_rows: list[dict[str, Any]] = []
+    metrics_rows: list[SftStepMetrics] = []
 
-    def _microbatch_loss(chunk: list[dict]) -> Any:
+    def _microbatch_loss(chunk: list[ReplayRecord]) -> Any:
         input_ids_list, labels_list = [], []
         for rec in chunk:
-            p_ids = tokenizer.encode(rec["prompt"], add_special_tokens=False)
-            c_ids = [
-                *tokenizer.encode(
-                    _clean_completion_trailing_eos(rec["completion"]), add_special_tokens=False
+            full, labels = build_sft_token_example(
+                prompt_ids=tokenizer.encode(rec.prompt, add_special_tokens=False),
+                completion_ids=tokenizer.encode(
+                    _clean_completion_trailing_eos(rec.completion), add_special_tokens=False
                 ),
-                completion_eos_id,
-            ]
-            full = (p_ids + c_ids)[:max_len]
-            labels = ([-100] * len(p_ids) + c_ids)[:max_len]
+                eos_id=completion_eos_id,
+                max_len=max_len,
+            )
             input_ids_list.append(torch.tensor(full, dtype=torch.long))
             labels_list.append(torch.tensor(labels, dtype=torch.long))
 
         max_t = max(t.size(0) for t in input_ids_list)
         input_ids = torch.full(
-            (len(chunk), max_t), tokenizer.pad_token_id, dtype=torch.long, device="cuda"
+            (len(chunk), max_t), tokenizer.pad_token_id, dtype=torch.long, device=device
         )
-        attn_mask = torch.zeros((len(chunk), max_t), dtype=torch.long, device="cuda")
-        labels_t = torch.full((len(chunk), max_t), -100, dtype=torch.long, device="cuda")
+        attn_mask = torch.zeros((len(chunk), max_t), dtype=torch.long, device=device)
+        labels_t = torch.full(
+            (len(chunk), max_t), SFT_IGNORE_LABEL_ID, dtype=torch.long, device=device
+        )
         for b, (inp, lab) in enumerate(zip(input_ids_list, labels_list, strict=True)):
             input_ids[b, : inp.size(0)] = inp
             attn_mask[b, : inp.size(0)] = 1
             labels_t[b, : lab.size(0)] = lab
         return model(input_ids=input_ids, attention_mask=attn_mask, labels=labels_t).loss
 
-    def _run_macro_step(batch_records: list[dict], step_num: int, epoch: int | None = None) -> None:
+    def _run_macro_step(
+        batch_records: list[ReplayRecord], step_num: int, epoch: int | None = None
+    ) -> None:
         optimizer.zero_grad()
         n_micro = max(1, (len(batch_records) + micro_bs - 1) // micro_bs)
         running_loss = 0.0
@@ -330,17 +363,23 @@ def main(cfg: DictConfig) -> None:
         optimizer.zero_grad()
         avg_loss = running_loss / n_micro
 
-        row: dict[str, Any] = {
-            "step": step_num,
-            "n_rollouts": len(batch_records),
-            "sft_loss": round(avg_loss, 6),
-            "grad_norm": round(grad_norm, 6),
+        wb_payload: dict[str, float | int] = {
+            WANDB_SFT_LOSS_KEY: avg_loss,
+            WANDB_SFT_GRAD_NORM_KEY: grad_norm,
         }
-        wb_payload: dict[str, float | int] = {"sft/loss": avg_loss, "sft/grad_norm": grad_norm}
+        optional: dict[str, int] = {}
         if epoch is not None:
-            row["epoch"] = epoch
-            wb_payload["sft/epoch"] = epoch
-        metrics_rows.append(row)
+            optional["epoch"] = epoch
+            wb_payload[WANDB_SFT_EPOCH_KEY] = epoch
+        metrics_rows.append(
+            SftStepMetrics(
+                step=step_num,
+                n_rollouts=len(batch_records),
+                sft_loss=avg_loss,
+                grad_norm=grad_norm,
+                **optional,
+            )
+        )
         if wandb_run is not None:
             wandb_run.log(wb_payload, step=step_num)
 
@@ -372,11 +411,9 @@ def main(cfg: DictConfig) -> None:
         paths.lora_stats_file, paths.step0_dir, paths.final_ckpt_dir, step=max(1, global_step)
     )
 
-    with paths.metrics_file.open("w", encoding="utf-8") as fh:
-        for r in metrics_rows:
-            fh.write(json.dumps(r) + "\n")
+    write_jsonl(paths.metrics_file, metrics_rows)
 
-    paths.done_file.write_text("ok\n", encoding="utf-8")
+    paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
     if wandb_run is not None:
         wandb_run.finish()
     logger.info("Saved replay adapter -> %s", paths.final_ckpt_dir)

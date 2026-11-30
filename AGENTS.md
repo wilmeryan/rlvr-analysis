@@ -41,14 +41,19 @@ This repository houses the reusable RLVR training, evaluation, rollout-autopsy, 
 - `configs/` — Hydra config groups (`model/`, `algo/`, `task/`, `lora/`, `infra/`, `logging/`, `exp/`). Hydra `run.dir` is routed to `runs/${exp_name}/hydra` (never root `outputs/`).
 - `experiments/<post>/` — Git-tracked per-post specs (`prereg_spec.md`), declarative sweeps (`sweep.yaml`), runbooks (`runbook.md`), and exploratory `notebooks/` (strip outputs via `make nb-clean` before committing).
 - `rlvr_analysis/` — Installable Python package (`cli.py` Typer entrypoint `rlvr`, plus `data/`, `train/`, `eval/`, `autopsy/`, `plots/`).
+  - `constants.py` — all enums and literal constants (file names, tokens, env var names, defaults). Add a named constant or enum member here instead of repeating a string literal.
+  - `schemas.py` — Pydantic models for every record we write or exchange (dataset rows, `lora_stats.jsonl` / `metrics.jsonl` rows, eval summaries). Field names and order are the on-disk artifact contract; use `BaseModel`, not `dataclass` or ad-hoc dicts.
+  - `config.py` — path layout models (`RunPaths`, `WorkspacePaths`, `AdapterPaths`), `EnvSettings`, logging, HF sync.
+  - `io_utils.py` — shared JSON / JSONL(.gz) readers and writers and rollout-file discovery.
 - `scripts/` — Vast.ai bootstrap (`setup_vast.sh`) and thin shell wrappers (`run_sweep.sh`, `run_in_tmux.sh`, `sync_hf.sh`) delegating to the Typer CLI (`rlvr`).
-- `tests/test_pipeline.py` — Must pass (`make test && make lint`) before any commit or GPU launch.
+- `tests/` — CPU suite; must pass (`make test && make lint`) before any commit or GPU launch. `test_pipeline.py` (end-to-end pipeline), `test_templates.py` (locked prompt text, train/eval parity), `test_datasets.py` (build/load, leakage, schema), `test_verifiers.py` (binary reward), `test_invariants.py` (Dr. GRPO / LoRA config guards), `test_rollout_io.py` (rollout dumps, SFT label masking), `test_train_cpu.py` (real `init_lora` + `run_sft_replay` on a tiny offline model; skipped without torch, run via `make test-train-cpu`). Changing locked prompt wording requires updating the digests in `test_templates.py` in the same commit.
 
 ## Standard Verification Commands
 
 ```bash
 make sync                                  # uv sync --extra dev
 make test                                  # Fast CPU tests (verifiers, SAT, Hydra, verl dry-run)
+make test-train-cpu                        # init-lora + sft-replay end-to-end on a tiny model (CPU torch)
 make lint                                  # ruff check + ruff format --check + ty check
 make train EXP=killswitch_kk DRY_RUN=1     # Inspect exact resolved verl command
 make nb-clean                              # Strip outputs from notebooks before git commit

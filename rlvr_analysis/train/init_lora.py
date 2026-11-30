@@ -8,13 +8,20 @@ Why this is mandatory:
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import hydra
 from omegaconf import DictConfig
 
-from rlvr_analysis.config import CONFIGS_DIR, FORBIDDEN_LORA_TARGETS, EnvSettings, get_logger
+from rlvr_analysis.config import AdapterPaths, EnvSettings, get_logger
+from rlvr_analysis.constants import (
+    CONFIGS_DIR,
+    FORBIDDEN_LORA_TARGETS,
+    HYDRA_CONFIG_NAME,
+    PEFT_DEFAULT_ADAPTER,
+)
+from rlvr_analysis.io_utils import read_json, write_json
+from rlvr_analysis.schemas import AdapterConfig, InitAdapterMeta
 
 logger = get_logger(__name__)
 
@@ -28,7 +35,7 @@ def validate_lora_targets(target_modules: list[str]) -> None:
         )
 
 
-@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name="config")
+@hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     EnvSettings().apply_runtime_env(create_cache_dirs=True)
     import torch
@@ -39,7 +46,8 @@ def main(cfg: DictConfig) -> None:
     validate_lora_targets(target_modules)
 
     out_dir = Path(str(cfg.lora.init_adapter_dir))
-    if (out_dir / "adapter_model.safetensors").exists():
+    adapter = AdapterPaths(root=out_dir)
+    if adapter.has_weights():
         logger.info("Step-0 adapter already exists at %s; skipping overwrite.", out_dir)
         return
 
@@ -68,28 +76,28 @@ def main(cfg: DictConfig) -> None:
     peft_model = get_peft_model(base_model, lora_cfg)
 
     for _name, module in peft_model.named_modules():
-        if hasattr(module, "lora_A") and "default" in module.lora_A:
-            module.lora_A["default"].to_empty(device="cpu")
-            module.lora_B["default"].to_empty(device="cpu")
-            module.reset_lora_parameters("default", init_lora_weights=True)
-            module.lora_A["default"].to(dtype=torch.bfloat16)
-            module.lora_B["default"].to(dtype=torch.bfloat16)
+        if hasattr(module, "lora_A") and PEFT_DEFAULT_ADAPTER in module.lora_A:
+            module.lora_A[PEFT_DEFAULT_ADAPTER].to_empty(device="cpu")
+            module.lora_B[PEFT_DEFAULT_ADAPTER].to_empty(device="cpu")
+            module.reset_lora_parameters(PEFT_DEFAULT_ADAPTER, init_lora_weights=True)
+            module.lora_A[PEFT_DEFAULT_ADAPTER].to(dtype=torch.bfloat16)
+            module.lora_B[PEFT_DEFAULT_ADAPTER].to(dtype=torch.bfloat16)
 
     peft_model.save_pretrained(out_dir, safe_serialization=True)
 
-    saved_cfg = json.loads((out_dir / "adapter_config.json").read_text(encoding="utf-8"))
-    assert saved_cfg["r"] == int(cfg.lora.rank), saved_cfg
-    assert saved_cfg["lora_alpha"] == int(cfg.lora.alpha), saved_cfg
-    validate_lora_targets(list(saved_cfg.get("target_modules", [])))
+    saved_cfg = AdapterConfig.model_validate(read_json(adapter.config_file))
+    assert saved_cfg.r == int(cfg.lora.rank), saved_cfg
+    assert saved_cfg.lora_alpha == int(cfg.lora.alpha), saved_cfg
+    validate_lora_targets(saved_cfg.target_modules)
 
-    meta = {
-        "model": str(cfg.model.hf_path),
-        "rank": int(cfg.lora.rank),
-        "alpha": int(cfg.lora.alpha),
-        "init_seed": int(cfg.lora.init_seed),
-        "target_modules": target_modules,
-    }
-    (out_dir / "init_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    meta = InitAdapterMeta(
+        model=str(cfg.model.hf_path),
+        rank=int(cfg.lora.rank),
+        alpha=int(cfg.lora.alpha),
+        init_seed=int(cfg.lora.init_seed),
+        target_modules=target_modules,
+    )
+    write_json(adapter.init_meta_file, meta.to_row())
     logger.info("Saved verified Step-0 A_0 adapter -> %s", out_dir)
 
 

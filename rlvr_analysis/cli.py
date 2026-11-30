@@ -3,30 +3,52 @@
 from __future__ import annotations
 
 import glob
-import json
 import shlex
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 import yaml
+from pydantic import TypeAdapter
 
-from rlvr_analysis.config import (
+from rlvr_analysis.config import AdapterPaths, EnvSettings, WorkspacePaths, sync_hf_artifacts
+from rlvr_analysis.constants import (
+    DEFAULT_EXP,
+    DEFAULT_INFRA,
+    DEFAULT_REMOTE_DIR,
+    DEFAULT_SOURCE_RUN,
+    DEFAULT_SSH_PORT,
     DEFAULT_SWEEP_FILE,
+    FORBIDDEN_LORA_TARGETS,
+    JSONL_GZ_SUFFIX,
     NOTEBOOK_GLOB,
-    EnvSettings,
+    SFT_EXP_BY_TASK,
+    SMOKE_EXP,
+    SMOKE_FINAL_MILESTONE_STEP,
+    SMOKE_INFRA,
+    SMOKE_INIT_ADAPTER_NAME,
+    SMOKE_LORA_ALPHA,
+    SMOKE_LORA_RANK,
+    SMOKE_MODEL_PRESET,
+    SMOKE_RUN_NAME,
+    SMOKE_SFT_RUN_NAME,
+    TEXT_ENCODING,
+    AlgoName,
+    LoraPreset,
+    PipelineModule,
     PromptTemplate,
     RankTarget,
     ReplayMode,
+    SweepPhase,
     SyncMode,
     TaskName,
     TaskTarget,
-    WorkspacePaths,
-    sync_hf_artifacts,
 )
+from rlvr_analysis.io_utils import dumps_pretty, read_json, write_jsonl
+from rlvr_analysis.schemas import AdapterConfig, SweepEntry
 
 app = typer.Typer(
     name="rlvr",
@@ -35,8 +57,24 @@ app = typer.Typer(
 )
 
 
-def _run_module(module: str, args: list[str]) -> None:
-    cmd = [sys.executable, "-m", module, *args]
+def hydra_override(key: str, value: Any) -> str:
+    """Render a `key=value` Hydra override (`True` -> `true`, `None` -> `null`, enums by value)."""
+    if isinstance(value, bool):
+        rendered = "true" if value else "false"
+    elif value is None:
+        rendered = "null"
+    else:
+        rendered = str(value)
+    return f"{key}={rendered}"
+
+
+def _lora_presets(rank: RankTarget, all_ranks: tuple[LoraPreset, ...]) -> list[str]:
+    """Resolve `--rank` into `configs/lora/` preset names (`all` keeps the given run order)."""
+    return [p.value for p in all_ranks] if rank is RankTarget.ALL else [f"r{rank}"]
+
+
+def _run_module(module: PipelineModule, args: list[str]) -> None:
+    cmd = [sys.executable, "-m", module.value, *args]
     typer.echo(f"$ {' '.join(shlex.quote(c) for c in cmd)}")
     subprocess.run(cmd, env=EnvSettings().build_subprocess_env(), check=True)
 
@@ -45,13 +83,13 @@ def _run_module(module: str, args: list[str]) -> None:
 def train(
     exp: Annotated[
         str, typer.Option("--exp", "-e", help="Hydra preset in configs/exp/")
-    ] = "post1_kk_r32",
+    ] = DEFAULT_EXP,
     seed: Annotated[
         int, typer.Option("--seed", "-s", help="Rollout/data seed (A_0 stays fixed)")
     ] = 1,
     infra: Annotated[
         str, typer.Option("--infra", help="Infra config (h100_1gpu | h100_2gpu)")
-    ] = "h100_1gpu",
+    ] = DEFAULT_INFRA,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print resolved verl command without running")
     ] = False,
@@ -64,12 +102,12 @@ def train(
 ) -> None:
     """Launch a single Dr. GRPO RL run via Hydra -> verl."""
     _run_module(
-        "rlvr_analysis.train.launch_verl",
+        PipelineModule.TRAIN,
         [
-            f"+exp={exp}",
-            f"seed={seed}",
-            f"infra={infra}",
-            f"dry_run={'true' if dry_run else 'false'}",
+            hydra_override("+exp", exp),
+            hydra_override("seed", seed),
+            hydra_override("infra", infra),
+            hydra_override("dry_run", dry_run),
             *(override or []),
         ],
     )
@@ -83,10 +121,10 @@ def sweep(
     ] = DEFAULT_SWEEP_FILE,
     phase: Annotated[
         str, typer.Option("--phase", "-p", help="Phase key (killswitch | lr_sweep | matrix)")
-    ] = "killswitch",
+    ] = SweepPhase.KILLSWITCH.value,
     infra: Annotated[
         str, typer.Option("--infra", help="Infra config (h100_1gpu | h100_2gpu)")
-    ] = "h100_1gpu",
+    ] = DEFAULT_INFRA,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Dry-run every entry in the sweep phase")
     ] = False,
@@ -103,29 +141,26 @@ def sweep(
         typer.echo(f"Sweep file not found: {file}", err=True)
         raise typer.Exit(code=1)
 
-    cfg = yaml.safe_load(file.read_text(encoding="utf-8"))
-    runs = cfg.get(phase, [])
+    manifest = yaml.safe_load(file.read_text(encoding=TEXT_ENCODING))
+    runs = TypeAdapter(list[SweepEntry]).validate_python(manifest.get(phase) or [])
     if not runs:
         typer.echo(f"No runs found for phase '{phase}' in {file}", err=True)
         raise typer.Exit(code=1)
 
     ws = WorkspacePaths()
     for idx, entry in enumerate(runs, 1):
-        exp = entry["exp"]
-        seed = int(entry.get("seed", 1))
-        overrides = list(entry.get("overrides", []))
-
-        exp_name = f"{exp}_s{seed}"
-        for ov in overrides:
-            if ov.startswith("exp_name="):
-                exp_name = ov.split("=", 1)[1]
-
-        if ws.run(exp_name).done_file.exists() and not dry_run:
-            typer.echo(f"[{idx}/{len(runs)}] Skipping completed run: {exp_name}")
+        if ws.run(entry.exp_name).done_file.exists() and not dry_run:
+            typer.echo(f"[{idx}/{len(runs)}] Skipping completed run: {entry.exp_name}")
             continue
 
-        typer.echo(f"\n[{idx}/{len(runs)}] Sweep entry: {exp_name}")
-        train(exp=exp, seed=seed, infra=infra, dry_run=dry_run, override=overrides)
+        typer.echo(f"\n[{idx}/{len(runs)}] Sweep entry: {entry.exp_name}")
+        train(
+            exp=entry.exp,
+            seed=entry.seed,
+            infra=infra,
+            dry_run=dry_run,
+            override=list(entry.overrides),
+        )
 
     if not dry_run:
         from rlvr_analysis.ops import maybe_auto_stop_vast_instance
@@ -151,16 +186,16 @@ def data(
     """Build deterministic verl Parquet datasets for MATH and/or K&K."""
     if task in (TaskTarget.ALL, TaskTarget.MATH):
         _run_module(
-            "rlvr_analysis.data.build_math",
-            [f"task={TaskName.MATH}", f"task.template={template}"],
+            PipelineModule.BUILD_MATH,
+            [hydra_override("task", TaskName.MATH), hydra_override("task.template", template)],
         )
     if task in (TaskTarget.ALL, TaskTarget.KK):
         _run_module(
-            "rlvr_analysis.data.build_kk",
+            PipelineModule.BUILD_KK,
             [
-                f"task={TaskName.KK}",
-                f"task.template={template}",
-                f"task.use_one_shot_n2={'true' if one_shot_n2 else 'false'}",
+                hydra_override("task", TaskName.KK),
+                hydra_override("task.template", template),
+                hydra_override("task.use_one_shot_n2", one_shot_n2),
             ],
         )
 
@@ -172,9 +207,8 @@ def init_lora(
     ] = RankTarget.ALL,
 ) -> None:
     """Create deterministic Step-0 A_0 PEFT adapters (explicitly excluding lm_head)."""
-    ranks = ["r1", "r32"] if rank is RankTarget.ALL else [f"r{rank}"]
-    for r_cfg in ranks:
-        _run_module("rlvr_analysis.train.init_lora", [f"lora={r_cfg}"])
+    for r_cfg in _lora_presets(rank, (LoraPreset.R1, LoraPreset.R32)):
+        _run_module(PipelineModule.INIT_LORA, [hydra_override("lora", r_cfg)])
 
 
 @app.command("step0-audit")
@@ -185,14 +219,14 @@ def step0_audit(
     ] = None,
 ) -> None:
     """Run 10-minute Step-0 template audit on Qwen3-8B-Base and dump Gate 1 manual_check.md."""
-    _run_module("rlvr_analysis.eval.step0_audit", list(override or []))
+    _run_module(PipelineModule.STEP0_AUDIT, list(override or []))
 
 
 @app.command("sft-replay")
 def sft_replay(
     source_run: Annotated[
         str, typer.Option("--source-run", help="Source RL run dir name under runs/")
-    ] = "post1_kk_r32_s1",
+    ] = DEFAULT_SOURCE_RUN,
     rank: Annotated[
         RankTarget, typer.Option("--rank", "-r", help="Target LoRA rank(s)")
     ] = RankTarget.ALL,
@@ -209,18 +243,15 @@ def sft_replay(
     ] = None,
 ) -> None:
     """Run Day-4 / Post 2-3 Maximum-Likelihood SFT replay over archived RL rollouts."""
-    exp_preset = (
-        "post1_math_sft_last" if TaskName.MATH.value in source_run.lower() else "post1_kk_sft_last"
-    )
-    ranks = ["r32", "r1"] if rank is RankTarget.ALL else [f"r{rank}"]
-    for r_cfg in ranks:
+    source_task = TaskName.MATH if TaskName.MATH.value in source_run.lower() else TaskName.KK
+    for r_cfg in _lora_presets(rank, (LoraPreset.R32, LoraPreset.R1)):
         _run_module(
-            "rlvr_analysis.train.run_sft_replay",
+            PipelineModule.SFT_REPLAY,
             [
-                f"+exp={exp_preset}",
-                f"lora={r_cfg}",
-                f"algo.source_run={source_run}",
-                f"algo.mode={mode}",
+                hydra_override("+exp", SFT_EXP_BY_TASK[source_task]),
+                hydra_override("lora", r_cfg),
+                hydra_override("algo.source_run", source_run),
+                hydra_override("algo.mode", mode),
                 *(override or []),
             ],
         )
@@ -274,16 +305,16 @@ def eval_ckpt(
 ) -> None:
     """Evaluate Base or any saved PEFT LoRA checkpoint (with optional knockouts or stress splits)."""
     _run_module(
-        "rlvr_analysis.eval.eval_checkpoint",
+        PipelineModule.EVAL_CHECKPOINT,
         [
-            f"task={task}",
-            f"eval.adapter_path={'null' if adapter is None else adapter}",
-            f"eval.lora_mask={'null' if lora_mask is None else lora_mask}",
-            f"eval.val_file={'null' if val_file is None else val_file}",
-            f"eval.max_tokens={'null' if max_tokens is None else max_tokens}",
-            f"eval.n_samples={n_samples}",
-            f"eval.full_math500={'true' if full_math500 else 'false'}",
-            f"eval.full_test={'true' if full_test else 'false'}",
+            hydra_override("task", task),
+            hydra_override("eval.adapter_path", adapter),
+            hydra_override("eval.lora_mask", lora_mask),
+            hydra_override("eval.val_file", val_file),
+            hydra_override("eval.max_tokens", max_tokens),
+            hydra_override("eval.n_samples", n_samples),
+            hydra_override("eval.full_math500", full_math500),
+            hydra_override("eval.full_test", full_test),
             *(override or []),
         ],
     )
@@ -302,12 +333,9 @@ def lora_diff(
 
     rows = compare_lora_checkpoints(ckpt_a, ckpt_b)
     if out is not None:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("w", encoding="utf-8") as fh:
-            for r in rows:
-                fh.write(json.dumps(r) + "\n")
-    mean_cos = sum(r["cos_delta_W"] for r in rows) / max(len(rows), 1)
-    mean_sub = sum(r["read_subspace_overlap"] for r in rows) / max(len(rows), 1)
+        write_jsonl(out, rows)
+    mean_cos = sum(r.cos_delta_W for r in rows) / max(len(rows), 1)
+    mean_sub = sum(r.read_subspace_overlap for r in rows) / max(len(rows), 1)
     typer.echo(
         f"[lora-diff] Compared {len(rows)} modules: mean cos(ΔW)={mean_cos:.4f}, "
         f"mean read_subspace_overlap={mean_sub:.4f}"
@@ -325,7 +353,7 @@ def autopsy(
     ] = None,
 ) -> None:
     """Compute Base->RL flip tables, 3-way failure-mode transitions, and transcripts."""
-    _run_module("rlvr_analysis.autopsy.rollout_diff", [f"task={task}", *(override or [])])
+    _run_module(PipelineModule.AUTOPSY, [hydra_override("task", task), *(override or [])])
 
 
 @app.command()
@@ -336,13 +364,13 @@ def plots(
     ] = None,
 ) -> None:
     """Render Post 1 headline SVGs (Figs 1–4) from logged eval summaries & metrics."""
-    _run_module("rlvr_analysis.plots.post1_figures", list(override or []))
+    _run_module(PipelineModule.PLOTS, list(override or []))
 
 
 @app.command("env")
 def inspect_env() -> None:
     """Print resolved `.env` & OS runtime settings (`EnvSettings`, secrets masked)."""
-    typer.echo(json.dumps(EnvSettings().masked_summary(), indent=2))
+    typer.echo(dumps_pretty(EnvSettings().masked_summary()))
 
 
 @app.command()
@@ -373,10 +401,10 @@ def watch(
             "--ssh", help="SSH target (e.g. root@ssh5.vast.ai; auto-detected from API if omitted)"
         ),
     ] = None,
-    port: Annotated[int, typer.Option("--port", "-p", help="SSH port")] = 22,
+    port: Annotated[int, typer.Option("--port", "-p", help="SSH port")] = DEFAULT_SSH_PORT,
     remote_dir: Annotated[
         str, typer.Option("--remote-dir", help="Repo path on remote Vast.ai host")
-    ] = "/workspace/rlvr-analysis",
+    ] = DEFAULT_REMOTE_DIR,
     interval: Annotated[int, typer.Option("--interval", help="Polling interval in seconds")] = 60,
     stall_minutes: Annotated[
         float,
@@ -466,7 +494,7 @@ def nb_clean(
 def smoke_test(
     infra: Annotated[
         str, typer.Option("--infra", help="Infra config (gpu_24gb | h100_1gpu)")
-    ] = "gpu_24gb",
+    ] = SMOKE_INFRA,
     use_wandb: Annotated[
         bool, typer.Option("--wandb/--no-wandb", help="Log smoke run to W&B")
     ] = False,
@@ -484,61 +512,69 @@ def smoke_test(
 ) -> None:
     """Run cheap ~3-min E2E pipeline smoke test (Qwen3-0.6B-Base, 3 verl steps, 24GB GPU)."""
     ws = WorkspacePaths()
+    wandb_override = hydra_override("logging.use_wandb", use_wandb)
     base_args = [
-        "+exp=smoke_e2e",
-        f"infra={infra}",
-        f"logging.use_wandb={'true' if use_wandb else 'false'}",
+        hydra_override("+exp", SMOKE_EXP),
+        hydra_override("infra", infra),
+        wandb_override,
         *(override or []),
     ]
 
     if dry_run:
         typer.echo("=== SMOKE TEST DRY RUN (Qwen3-0.6B-Base, 3 steps) ===")
-        _run_module("rlvr_analysis.train.launch_verl", [*base_args, "dry_run=true"])
+        _run_module(PipelineModule.TRAIN, [*base_args, hydra_override("dry_run", True)])
         return
 
     typer.echo("[smoke-test 1/4] Building tiny K&K smoke dataset (64 train / 16 val)...")
-    _run_module("rlvr_analysis.data.build_kk", base_args)
+    _run_module(PipelineModule.BUILD_KK, base_args)
 
     typer.echo("[smoke-test 2/4] Initializing Step-0 A_0 PEFT adapter (Qwen3-0.6B-Base, r=4)...")
-    _run_module("rlvr_analysis.train.init_lora", base_args)
+    _run_module(PipelineModule.INIT_LORA, base_args)
 
     typer.echo("[smoke-test 3/4] Running 3-step verl Dr. GRPO + vLLM rollout...")
-    _run_module("rlvr_analysis.train.launch_verl", base_args)
+    _run_module(PipelineModule.TRAIN, base_args)
 
     typer.echo(
         "[smoke-test 4/4] Verifying saved artifacts (A_0, adapter_config, rollouts_train)..."
     )
-    smoke_paths = ws.run("smoke_e2e_s1")
-    step0_cfg = json.loads((smoke_paths.step0_dir / "adapter_config.json").read_text())
-    step2_cfg = json.loads((smoke_paths.step_ckpt_dir(2) / "adapter_config.json").read_text())
-    assert step0_cfg["r"] == 4, step0_cfg
-    assert step2_cfg["r"] == 4, step2_cfg
-    assert step2_cfg["lora_alpha"] == 32, step2_cfg
-    assert "lm_head" not in step2_cfg.get("target_modules", []), step2_cfg
-    gz_files = list(smoke_paths.rollouts_train_dir.glob("*.jsonl.gz"))
+    smoke_paths = ws.run(SMOKE_RUN_NAME)
+
+    def _load_adapter_config(adapter_dir: Path) -> AdapterConfig:
+        return AdapterConfig.model_validate(read_json(AdapterPaths(root=adapter_dir).config_file))
+
+    step0_cfg = _load_adapter_config(smoke_paths.step0_dir)
+    final_cfg = _load_adapter_config(smoke_paths.step_ckpt_dir(SMOKE_FINAL_MILESTONE_STEP))
+    assert step0_cfg.r == SMOKE_LORA_RANK, step0_cfg
+    assert final_cfg.r == SMOKE_LORA_RANK, final_cfg
+    assert final_cfg.lora_alpha == SMOKE_LORA_ALPHA, final_cfg
+    assert FORBIDDEN_LORA_TARGETS.isdisjoint(final_cfg.target_modules), final_cfg
+    gz_files = list(smoke_paths.rollouts_train_dir.glob(f"*{JSONL_GZ_SUFFIX}"))
     assert gz_files, f"No gzipped training rollouts found under {smoke_paths.rollouts_train_dir}"
     typer.echo(
-        f"  [OK] Verified step_0 & step_2 PEFT adapters + {len(gz_files)} gzipped rollout batch(es)."
+        f"  [OK] Verified step_0 & step_{SMOKE_FINAL_MILESTONE_STEP} PEFT adapters "
+        f"+ {len(gz_files)} gzipped rollout batch(es)."
     )
 
     if run_sft:
         typer.echo("[smoke-test bonus] Running 1-epoch MLE SFT replay on dumped smoke batch...")
         _run_module(
-            "rlvr_analysis.train.run_sft_replay",
+            PipelineModule.SFT_REPLAY,
             [
-                "model=qwen3_0p6b_base",
-                "algo=sft_replay",
-                f"task.train_file={ws.smoke_kk_train_file}",
-                "lora=r32",
-                "lora.rank=4",
-                f"lora.init_adapter_dir={ws.init_adapters_dir / 'smoke_r4_seed42'}",
-                "algo.source_run=smoke_e2e_s1",
-                "algo.epochs=1",
-                "algo.batch_size=8",
-                "algo.micro_batch_size=2",
-                "algo.max_seq_len=1024",
-                "exp_name=smoke_e2e_sft_s1",
-                f"logging.use_wandb={'true' if use_wandb else 'false'}",
+                hydra_override("model", SMOKE_MODEL_PRESET),
+                hydra_override("algo", AlgoName.SFT_REPLAY),
+                hydra_override("task.train_file", ws.smoke_kk_train_file),
+                hydra_override("lora", LoraPreset.R32),
+                hydra_override("lora.rank", SMOKE_LORA_RANK),
+                hydra_override(
+                    "lora.init_adapter_dir", ws.init_adapters_dir / SMOKE_INIT_ADAPTER_NAME
+                ),
+                hydra_override("algo.source_run", SMOKE_RUN_NAME),
+                hydra_override("algo.epochs", 1),
+                hydra_override("algo.batch_size", 8),
+                hydra_override("algo.micro_batch_size", 2),
+                hydra_override("algo.max_seq_len", 1024),
+                hydra_override("exp_name", SMOKE_SFT_RUN_NAME),
+                wandb_override,
             ],
         )
 

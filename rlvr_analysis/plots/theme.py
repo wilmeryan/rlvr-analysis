@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import matplotlib.pyplot as plt
 
-from rlvr_analysis.config import FailureMode
+from rlvr_analysis.constants import FailureMode, PlotSeries
 
 PALETTE: dict[str, str] = {
-    "r32": "#1f5a99",  # deep cobalt
-    "r1": "#d95f02",  # warm vermilion
-    "base": "#666666",  # slate gray
-    "sft": "#2a9d8f",  # muted teal
+    PlotSeries.R32: "#1f5a99",  # deep cobalt
+    PlotSeries.R1: "#d95f02",  # warm vermilion
+    PlotSeries.BASE: "#666666",  # slate gray
+    PlotSeries.SFT: "#2a9d8f",  # muted teal
     FailureMode.CORRECT: "#2a9d8f",
     FailureMode.DOOM_LOOP: "#d62828",
     FailureMode.MAX_TOKENS: "#f4a261",

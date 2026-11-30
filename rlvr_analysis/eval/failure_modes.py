@@ -5,7 +5,7 @@ from __future__ import annotations
 import zlib
 from collections import Counter
 
-from rlvr_analysis.config import FailureMode
+from rlvr_analysis.constants import TEXT_ENCODING, FailureMode, StopReason, is_pass
 
 
 def is_doom_loop(
@@ -28,7 +28,7 @@ def is_doom_loop(
             if top_count >= min_repeats:
                 return True
 
-    tail = cleaned[-tail_chars:].encode("utf-8")
+    tail = cleaned[-tail_chars:].encode(TEXT_ENCODING)
     if len(tail) >= 400:
         ratio = len(zlib.compress(tail, level=6)) / len(tail)
         if ratio < max_compression_ratio:
@@ -40,16 +40,16 @@ def is_doom_loop(
 def tag_failure_mode(
     completion: str,
     reward: float,
-    stop_reason: str = "stop",
+    stop_reason: str = StopReason.STOP.value,
     completion_len: int | None = None,
     max_tokens: int = 2048,
 ) -> FailureMode:
     """Assign a mutually exclusive `FailureMode` enum (`correct` + 3 failure modes)."""
-    if reward >= 0.5:
+    if is_pass(reward):
         return FailureMode.CORRECT
     if is_doom_loop(completion):
         return FailureMode.DOOM_LOOP
-    hit_limit = stop_reason.lower() == "length" or (
+    hit_limit = stop_reason.lower() == StopReason.LENGTH or (
         completion_len is not None and completion_len >= max_tokens - 2
     )
     if hit_limit:

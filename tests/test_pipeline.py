@@ -46,19 +46,19 @@ def test_extract_last_boxed_nested() -> None:
 
 def test_verify_math_symbolic_equivalence() -> None:
     res_frac = verify_math(r"So the answer is \boxed{\frac{1}{2}}.", "0.5")
-    assert res_frac["score"] == 1.0
-    assert res_frac["parse_ok"] is True
+    assert res_frac.score == 1.0
+    assert res_frac.parse_ok is True
 
     res_rad = verify_math(r"Therefore \boxed{2\sqrt{3}}", r"\sqrt{12}")
-    assert res_rad["score"] == 1.0
+    assert res_rad.score == 1.0
 
     res_wrong = verify_math(r"Therefore \boxed{42}", "41")
-    assert res_wrong["score"] == 0.0
-    assert res_wrong["parse_ok"] is True
+    assert res_wrong.score == 0.0
+    assert res_wrong.parse_ok is True
 
     res_unparsed = verify_math("The answer is 42 without box.", "42")
-    assert res_unparsed["score"] == 0.0
-    assert res_unparsed["parse_ok"] is False
+    assert res_unparsed.score == 0.0
+    assert res_unparsed.parse_ok is False
 
 
 def test_verify_kk_exact_assignment_and_parse_ok() -> None:
@@ -66,8 +66,8 @@ def test_verify_kk_exact_assignment_and_parse_ok() -> None:
 
     good = "Step by step...\nFinal Answer: Alice is a knight. Bob is a knave. Chloe is a knight."
     res = verify_kk(good, json.dumps(gt))
-    assert res["score"] == 1.0
-    assert res["parse_ok"] is True
+    assert res.score == 1.0
+    assert res.parse_ok is True
 
     # Revision: last stated assignment should win
     revised = (
@@ -75,20 +75,20 @@ def test_verify_kk_exact_assignment_and_parse_ok() -> None:
         "<answer>Alice: knight, Bob: knave, Chloe: knight</answer>"
     )
     res_rev = verify_kk(revised, gt)
-    assert res_rev["score"] == 1.0
-    assert res_rev["parse_ok"] is True
+    assert res_rev.score == 1.0
+    assert res_rev.parse_ok is True
 
     # Missing one character -> parse_ok=False, score=0.0
     partial = "Alice is a knight. Bob is a knave."
     res_partial = verify_kk(partial, gt)
-    assert res_partial["score"] == 0.0
-    assert res_partial["parse_ok"] is False
+    assert res_partial.score == 0.0
+    assert res_partial.parse_ok is False
 
     # Parsed all but wrong on one -> parse_ok=True, score=0.0
     wrong = "Alice is a knight. Bob is a knight. Chloe is a knight."
     res_wrong = verify_kk(wrong, gt)
-    assert res_wrong["score"] == 0.0
-    assert res_wrong["parse_ok"] is True
+    assert res_wrong.score == 0.0
+    assert res_wrong.parse_ok is True
 
 
 def test_compute_score_verl_signature() -> None:
@@ -109,8 +109,8 @@ def test_kk_generator_unique_sat_and_disjoint_names() -> None:
     rng = random.Random(123)
     for n in (3, 4, 5, 6, 7):
         puzzle = generate_unique_puzzle(n, rng)
-        assert puzzle["n_people"] == n
-        assert len(puzzle["solution"]) == n
+        assert puzzle.n_people == n
+        assert len(puzzle.solution) == n
 
 
 def test_kk_split_zero_train_val_overlap() -> None:
@@ -185,8 +185,14 @@ def test_failure_mode_tagger_and_flip_matrix() -> None:
         "p2": {"reward": 1.0, "failure_mode": "correct", "difficulty": "n=3"},
     }
     diff = compute_flip_matrix(base, rl)
-    assert diff["flips"] == {"0->1": 1, "1->1": 1}
-    assert diff["transitions"]["doom_loop -> correct"] == 1
+    assert diff.flips == {"0->1": 1, "1->1": 1}
+    assert diff.transitions["doom_loop -> correct"] == 1
+    assert [ex.prompt_id for ex in diff.flipped_examples] == ["p1"]
+    assert diff.summary().to_row() == {
+        "n_prompts": 2,
+        "flips": {"0->1": 1, "1->1": 1},
+        "transitions": {"doom_loop -> correct": 1, "correct -> correct": 1},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +273,7 @@ def test_wandb_id_persistence_and_rollout_archive_roundtrip(tmp_path: Path) -> N
     # Unfiltered last-batch MLE replay loads the last file
     recs = load_rollout_records(rdir, mode="last_batch", filter_positive_only=False)
     assert len(recs) == 1
-    assert recs[0]["completion"] == "A2!"
+    assert recs[0].completion == "A2!"
 
     # Chronological replay loads both right and wrong rollouts
     all_recs = load_rollout_records(rdir, mode="chrono", filter_positive_only=False)
@@ -359,8 +365,8 @@ def test_official_kk_and_perturbed_kk_formatting_and_grading() -> None:
 
     rng = random.Random(2026)
     p8 = generate_unique_puzzle(8, rng)
-    assert p8["n_people"] == 8
-    assert len(p8["solution"]) == 8
+    assert p8.n_people == 8
+    assert len(p8.solution) == 8
 
     # Official K-and-K flip_role row (where knight_knave maps 'knight' -> 'knave' and 'knave' -> 'knight')
     flip_rec = {
@@ -389,12 +395,12 @@ def test_official_kk_and_perturbed_kk_formatting_and_grading() -> None:
     # Official perturbed-knights-and-knaves random_pair roles (even when all inhabitants share one role)
     gt_all_altruist = {"Alice": "altruist", "Bob": "altruist"}
     ok = verify_kk("Conclusion: **Alice:** an altruist, Bob -> altruist.", gt_all_altruist)
-    assert ok["score"] == 1.0
-    assert ok["parse_ok"] is True
+    assert ok.score == 1.0
+    assert ok.parse_ok is True
 
     wrong = verify_kk("Conclusion: Alice is an altruist, Bob is an egoist.", gt_all_altruist)
-    assert wrong["score"] == 0.0
-    assert wrong["parse_ok"] is True
+    assert wrong.score == 0.0
+    assert wrong.parse_ok is True
 
 
 def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
@@ -404,11 +410,11 @@ def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
     for task in ("math", "kk"):
         msgs = build_prompt_messages("Test puzzle?", task=task, template="qwen_math")
         assert len(msgs) == 2
-        assert msgs[0]["role"] == "system"
-        assert msgs[1]["role"] == "user"
+        assert msgs[0].role == "system"
+        assert msgs[1].role == "user"
         rendered_chatml = (
-            f"<|im_start|>{msgs[0]['role']}\n{msgs[0]['content']}<|im_end|>\n"
-            f"<|im_start|>{msgs[1]['role']}\n{msgs[1]['content']}<|im_end|>\n"
+            f"<|im_start|>{msgs[0].role}\n{msgs[0].content}<|im_end|>\n"
+            f"<|im_start|>{msgs[1].role}\n{msgs[1].content}<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
         assert rendered_chatml == render_prompt("Test puzzle?", task=task, template="qwen_math")
@@ -435,8 +441,8 @@ def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
         "<|im_start|>assistant\n\\boxed{20}"
     )
     res_m = verify_math(hallucinated_math, "7")
-    assert res_m["score"] == 1.0
-    assert res_m["extracted"] == "7"
+    assert res_m.score == 1.0
+    assert res_m.extracted == "7"
 
     hallucinated_kk = (
         "Alice is a knight. Bob is a knave.<|im_end|>\n"
@@ -444,12 +450,12 @@ def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
         "<|im_start|>assistant\nAlice is a knave. Bob is a knight."
     )
     res_k = verify_kk(hallucinated_kk, {"Alice": "knight", "Bob": "knave"})
-    assert res_k["score"] == 1.0
-    assert res_k["parse_ok"] is True
+    assert res_k.score == 1.0
+    assert res_k.parse_ok is True
 
     unclosed_r1 = "Thinking...</think><answer>Alice is a pioneer. Bob is a laggard."
     res_r1 = verify_kk(unclosed_r1, {"Alice": "pioneer", "Bob": "laggard"})
-    assert res_r1["score"] == 1.0
+    assert res_r1.score == 1.0
 
 
 def test_prepare_verl_model_dir_eos_and_passthrough_template(tmp_path: Path) -> None:
@@ -474,7 +480,7 @@ def test_prepare_verl_model_dir_eos_and_passthrough_template(tmp_path: Path) -> 
     assert (view_qwen / "model.safetensors").is_symlink()
     gen_qwen = json.loads((view_qwen / "generation_config.json").read_text())
     tok_qwen = json.loads((view_qwen / "tokenizer_config.json").read_text())
-    assert gen_qwen["eos_token_id"] == [151645, 151643]
+    assert gen_qwen["eos_token_id"] == [151643, 151645]
     assert tok_qwen["chat_template"] == "ORIGINAL_CHATML_TEMPLATE"
     # Source cache directory must remain untouched
     assert json.loads((mock_src / "generation_config.json").read_text())["eos_token_id"] == 151643
@@ -513,11 +519,11 @@ def test_sft_replay_restores_stripped_chatml_prompts_and_eos(tmp_path: Path) -> 
     # Test both exact Parquet lookup and fallback regex restoration
     recs_lookup = load_rollout_records(rdir, template="qwen_math", prompt_lookup=lookup)
     recs_regex = load_rollout_records(rdir, template="qwen_math", prompt_lookup=None)
-    assert recs_lookup[0]["prompt"] == full_prompt
-    assert recs_regex[0]["prompt"] == full_prompt
-    assert recs_lookup[0]["completion"] == "Final Answer!"
+    assert recs_lookup[0].prompt == full_prompt
+    assert recs_regex[0].prompt == full_prompt
+    assert recs_lookup[0].completion == "Final Answer!"
 
-    class _DummyTok:
+    class _BaseTok:
         eos_token_id = 151643
         unk_token_id = None
 
@@ -525,8 +531,15 @@ def test_sft_replay_restores_stripped_chatml_prompts_and_eos(tmp_path: Path) -> 
         def convert_tokens_to_ids(tok: str) -> int:
             return 151645 if tok == "<|im_end|>" else -1
 
-    assert _resolve_completion_eos_id(_DummyTok(), "qwen_math") == 151645
-    assert _resolve_completion_eos_id(_DummyTok(), "no_template") == 151643
+    class _ChatTok:
+        eos_token_id = 151645
+
+    # Base models must train toward their trained native EOS (<|endoftext|>, 151643), never an
+    # untrained <|im_end|> row under frozen lm_head; Chat models naturally use their own 151645.
+    assert _resolve_completion_eos_id(_BaseTok(), "qwen_math") == 151643
+    assert _resolve_completion_eos_id(_BaseTok(), "no_template") == 151643
+    assert _resolve_completion_eos_id(_BaseTok(), "r1_think") == 151643
+    assert _resolve_completion_eos_id(_ChatTok(), "qwen_math") == 151645
 
     # Ensure 1-shot n=2 prefix never shadows the actual puzzle n in telemetry._infer_difficulty
     one_shot_prompt = render_prompt(
@@ -555,7 +568,7 @@ def test_pass_at_k_curve_and_numeric_sft_window(tmp_path: Path) -> None:
 
     last_one = load_rollout_records(rdir, mode="last_batch")
     assert len(last_one) == 1
-    assert last_one[0]["completion"] == "C11"
+    assert last_one[0].completion == "C11"
 
     last_win = load_rollout_steps(rdir, mode="last_window", window_steps=3)
     assert [step for step, _ in last_win] == [9, 10, 11]
@@ -650,9 +663,9 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
 
     stats_20 = compute_lora_step_stats(step0, ckpt_dir / "step_20", step=20)
     assert len(stats_20) == 2
-    down_row = next(r for r in stats_20 if r["module"] == "down_proj")
-    assert down_row["cos_A_A0"] > 0.999
-    assert abs(down_row["stable_rank"] - 1.0) < 1e-4  # rank-1 outer product B -> stable_rank == 1
+    down_row = next(r for r in stats_20 if r.module == "down_proj")
+    assert down_row.cos_A_A0 > 0.999
+    assert abs(down_row.stable_rank - 1.0) < 1e-4  # rank-1 outer product B -> stable_rank == 1
 
     # Verify cross-rank compare_lora_checkpoints matches dense Frobenius cosine
     r1_ckpt = tmp_path / "r1_ckpt"
@@ -680,12 +693,12 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
         @ t1["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
     )
     dense_cos = float(np.sum(dw_20 * dw_1) / (np.linalg.norm(dw_20) * np.linalg.norm(dw_1)))
-    assert abs(diff_rows[0]["cos_delta_W"] - dense_cos) < 1e-4
+    assert abs(diff_rows[0].cos_delta_W - dense_cos) < 1e-4
 
     # Verify surgical LoRA knockouts (drop_attn & keep_layers)
     masked_dir = tmp_path / "masked_drop_attn"
     info = create_masked_lora_adapter(ckpt_dir / "step_20", masked_dir, "drop_attn")
-    assert info == {"kept_modules": 1, "zeroed_modules": 1}
+    assert info.to_row() == {"kept_modules": 1, "zeroed_modules": 1}
     masked_t = load_safetensors_as_fp32(masked_dir / "adapter_model.safetensors")
     assert np.all(masked_t["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"] == 0.0)
     assert np.any(masked_t["base_model.model.model.layers.2.mlp.down_proj.lora_B.weight"] != 0.0)
@@ -719,14 +732,8 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
 def test_central_config_enums_paths_and_env_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from rlvr_analysis.config import (
-        EnvSettings,
-        FailureMode,
-        PromptTemplate,
-        ReplayMode,
-        TaskName,
-        WorkspacePaths,
-    )
+    from rlvr_analysis.config import EnvSettings, WorkspacePaths
+    from rlvr_analysis.constants import FailureMode, PromptTemplate, ReplayMode, TaskName
 
     assert f"{ReplayMode.LAST_WINDOW}" == "last_window"
     assert PromptTemplate("qwen_math") is PromptTemplate.QWEN_MATH
@@ -825,7 +832,7 @@ def test_stall_watchdog_auto_resume_and_safe_midrun_gzip(tmp_path: Path) -> None
     from rlvr_analysis.config import RunPaths
     from rlvr_analysis.train.launch_verl import run_verl_with_resilience
 
-    paths = RunPaths(tmp_path / "run_stall")
+    paths = RunPaths(root=tmp_path / "run_stall")
     paths.rollouts_train_dir.mkdir(parents=True)
     for step in (1, 2, 10):
         (paths.rollouts_train_dir / f"{step}.jsonl").write_text(
@@ -873,7 +880,8 @@ def test_vast_watch_alerts_auto_stop_and_eval_wandb_table_sampling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import rlvr_analysis.ops as ops
-    from rlvr_analysis.config import EnvSettings, WatchAlertKind
+    from rlvr_analysis.config import EnvSettings
+    from rlvr_analysis.constants import WatchAlertKind
     from rlvr_analysis.train.telemetry import (
         collect_verl_eval_table_rows,
         sample_eval_rollout_table_rows,
@@ -978,9 +986,232 @@ def test_vast_watch_alerts_auto_stop_and_eval_wandb_table_sampling(
     ]
     rows = sample_eval_rollout_table_rows(eval_recs, max_rows=4, step=50)
     assert len(rows) == 4
-    assert {r[1] for r in rows} == {"p1", "p2", "p3", "p4"}
+    assert {r.prompt_id for r in rows} == {"p1", "p2", "p3", "p4"}
 
     (eval_dir / "50.jsonl").write_text("\n".join(json.dumps(r) for r in eval_recs) + "\n")
     collected = collect_verl_eval_table_rows(eval_dir, milestone_steps={0, 50}, per_step_rows=3)
     assert len(collected) == 3
-    assert all(r[0] == 50 for r in collected)
+    assert all(r.step == 50 for r in collected)
+
+
+# ---------------------------------------------------------------------------
+# 7. Typed Schemas, Path Models, Settings Hygiene & Remote Probe
+# ---------------------------------------------------------------------------
+def test_dataset_rows_roundtrip_parquet_and_keep_verl_schema(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from rlvr_analysis.data.build_math import format_math_rows
+    from rlvr_analysis.schemas import EvalQuestion, KKExtraInfo, MathExtraInfo, load_dataset_rows
+
+    kk_df, _ = build_kk_split(
+        counts_by_n={3: 2, 7: 1}, seed=5, template="qwen_math", use_one_shot_n2=False, split="val"
+    )
+    assert list(kk_df.columns) == [
+        "data_source",
+        "prompt",
+        "prompt_text",
+        "ability",
+        "reward_model",
+        "extra_info",
+    ]
+    assert list(kk_df.iloc[0]["reward_model"]) == ["style", "ground_truth"]
+    assert kk_df.iloc[0]["reward_model"]["style"] == "rule"
+    assert kk_df.iloc[0]["prompt"][0] == {
+        "role": "system",
+        "content": kk_df.iloc[0]["prompt"][0]["content"],
+    }
+
+    kk_path = tmp_path / "kk.parquet"
+    kk_df.to_parquet(kk_path, index=False)
+    kk_rows = load_dataset_rows(kk_path)
+    assert [r.prompt_text for r in kk_rows] == kk_df["prompt_text"].tolist()
+    assert all(isinstance(r.extra_info, KKExtraInfo) for r in kk_rows)
+    assert [r.extra_info.difficulty for r in kk_rows] == ["n=3", "n=3", "n=7_ood"]
+    assert [m.role for m in kk_rows[0].prompt] == ["system", "user"]
+    assert verify_kk("nothing", kk_rows[0].reward_model.ground_truth).parse_ok is False
+    # Re-serializing the validated rows reproduces the original frame exactly
+    assert pd.DataFrame([r.to_row() for r in kk_rows]).equals(kk_df)
+
+    math_df = format_math_rows(
+        [{"problem": "Compute 3+4.", "answer": "7", "level": "Level 5", "subject": "Algebra"}],
+        template="no_template",
+        split="val_200",
+    )
+    math_path = tmp_path / "math.parquet"
+    math_df.to_parquet(math_path, index=False)
+    (math_row,) = load_dataset_rows(math_path)
+    assert isinstance(math_row.extra_info, MathExtraInfo)
+    question = EvalQuestion.from_dataset_row(math_row)
+    assert question.model_dump() == {
+        "prompt_id": "math_val_200_00000",
+        "question": "Compute 3+4.",
+        "difficulty": "hard_l5",
+        "ground_truth": "7",
+    }
+
+
+def test_path_and_record_models_are_frozen_and_validated() -> None:
+    from pydantic import ValidationError
+
+    from rlvr_analysis.config import AdapterPaths, RunPaths, WorkspacePaths
+    from rlvr_analysis.schemas import (
+        EVAL_TABLE_COLUMNS,
+        AdapterConfig,
+        AuditVariantSummary,
+        LoraModuleStats,
+        StepMetrics,
+        SweepEntry,
+    )
+
+    rp = RunPaths(root=Path("runs") / "x")
+    assert RunPaths.coerce(rp) is rp
+    assert RunPaths.coerce(Path("runs") / "x") == rp
+    assert hash(rp) == hash(RunPaths(root=Path("runs/x")))
+    with pytest.raises(ValidationError):
+        rp.root = Path("elsewhere")  # ty: ignore[invalid-assignment]
+    assert WorkspacePaths().run("x") == rp
+    assert AdapterPaths(root=rp.step0_dir).weights_file.name == "adapter_model.safetensors"
+
+    cfg = AdapterConfig.model_validate({"r": 4, "lora_alpha": 32, "peft_type": "LORA"})
+    assert cfg.scaling == 8.0
+    assert cfg.target_modules == []
+
+    # Unknown / misspelled record keys are rejected instead of silently written to disk
+    with pytest.raises(ValidationError):
+        SweepEntry.model_validate({"exp": "killswitch_kk", "sed": 2})
+    entry = SweepEntry(exp="post1_kk_r32", seed=2, overrides=["algo.lr=1e-4"])
+    assert entry.exp_name == "post1_kk_r32_s2"
+    assert SweepEntry(exp="e", overrides=["exp_name=custom", "algo.lr=1"]).exp_name == "custom"
+
+    stats = LoraModuleStats(
+        step=1,
+        layer=0,
+        module="q_proj",
+        rank=4,
+        alpha=32.0,
+        norm_B=0.123456789,
+        norm_A=1.0,
+        norm_A_delta=0.0,
+        cos_A_A0=1.0,
+        subspace_overlap_A0=1.0,
+        norm_BA=0.0,
+        sigma_1=0.0,
+        stable_rank=0.0,
+    )
+    assert stats.norm_B == 0.123457
+    assert list(stats.to_row())[:5] == ["step", "layer", "module", "rank", "alpha"]
+
+    # Nullable-but-always-present fields are kept; unset optional scalars are omitted
+    metrics = StepMetrics(
+        step=3,
+        n_rollouts=8,
+        reward_mean=0.123456,
+        parse_ok_rate=None,
+        all_zero_group_frac=0.5,
+        all_one_group_frac=0.25,
+        zero_var_group_frac=0.75,
+        len_correct=101.26,
+        len_incorrect=None,
+    ).to_row()
+    assert metrics["reward_mean"] == 0.1235
+    assert metrics["len_correct"] == 101.3
+    assert metrics["parse_ok_rate"] is None
+    assert "kl_sampler_learner" not in metrics
+    assert "reward_by_difficulty" not in metrics
+
+    audit_row = AuditVariantSummary(
+        task="kk",
+        template="qwen_math",
+        one_shot_n2=False,
+        pass_at_1=0.1,
+        pass_at_8=0.4,
+        parse_fail_rate=0.05,
+        avg_len=512.04,
+        pass_at_1_by_bucket={"n=3": 0.2},
+        pass_at_8_by_bucket={"n=3": 0.6},
+    ).to_row()
+    assert audit_row["pass@1"] == 0.1
+    assert audit_row["pass@8_by_bucket"] == {"n=3": 0.6}
+    assert EVAL_TABLE_COLUMNS[:3] == ("step", "prompt_id", "difficulty")
+
+
+def test_sweep_manifest_cli_overrides_and_blank_env_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+    from pydantic import TypeAdapter
+
+    from rlvr_analysis.cli import hydra_override
+    from rlvr_analysis.config import EnvSettings, is_null_like, optional_path
+    from rlvr_analysis.constants import DEFAULT_SWEEP_FILE, SweepPhase, TaskName
+    from rlvr_analysis.schemas import SweepEntry
+
+    manifest = yaml.safe_load(DEFAULT_SWEEP_FILE.read_text(encoding="utf-8"))
+    for phase in SweepPhase:
+        entries = TypeAdapter(list[SweepEntry]).validate_python(manifest[phase.value])
+        assert entries
+        assert len({e.exp_name for e in entries}) == len(entries)
+
+    assert hydra_override("dry_run", True) == "dry_run=true"
+    assert hydra_override("eval.adapter_path", None) == "eval.adapter_path=null"
+    assert hydra_override("task", TaskName.KK) == "task=kk"
+    assert hydra_override("eval.n_samples", 16) == "eval.n_samples=16"
+
+    assert is_null_like(None)
+    assert is_null_like("None")
+    assert not is_null_like("")
+    assert is_null_like("  ", blank_is_null=True)
+    assert optional_path("null_like/file.parquet") == Path("null_like/file.parquet")
+    assert optional_path("none") is None
+
+    for key in ("HF_SYNC_ENABLED", "VAST_AUTO_STOP", "LOG_LEVEL", "WANDB_MODE", "HF_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "HF_SYNC_ENABLED=\nVAST_AUTO_STOP=\nLOG_LEVEL=\nWANDB_MODE=offline\nHF_TOKEN=s3cr3t-value\n",
+        encoding="utf-8",
+    )
+    settings = EnvSettings()
+    assert settings.hf_sync_enabled is True
+    assert settings.vast_auto_stop is False
+    assert settings.log_level == "INFO"
+    assert settings.wandb_mode == "offline"
+    assert settings.hf_token_value == "s3cr3t-value"
+    assert (
+        "s3cr3t-value" not in f"{settings!r} {settings.model_dump()} {settings.model_dump_json()}"
+    )
+    assert settings.to_runtime_env()["HF_TOKEN"] == "s3cr3t-value"
+
+
+def test_remote_probe_command_runs_under_a_real_shell(tmp_path: Path) -> None:
+    import subprocess
+
+    import rlvr_analysis.ops as ops
+
+    watch_dir = tmp_path / "remote repo"  # the space exercises shell quoting
+    done_run = watch_dir / "runs" / "run_done"
+    live_run = watch_dir / "runs" / "run_live"
+    done_run.mkdir(parents=True)
+    live_run.mkdir(parents=True)
+    (done_run / "DONE").write_text("ok\n")
+    (live_run / "train.log").write_text("step:7 - actor/entropy:0.3\nglobal_step = 12 done\n")
+
+    raw = subprocess.check_output(
+        ["bash", "-c", ops.build_remote_probe_command(str(watch_dir))], text=True
+    )
+    snap = ops.parse_remote_probe_output("Welcome to vast.ai\n" + raw)
+    assert snap.ok is True
+    assert (snap.done_runs, snap.total_runs) == (1, 2)
+    assert snap.active_run == "run_live"
+    assert snap.latest_step == 12
+    assert snap.log_age_sec is not None
+    assert snap.disk_free_gb is not None
+
+    info = ops.VastInstanceInfo.from_api(
+        7, {"cur_state": "Running", "dph_total": "n/a", "disk_space": "80", "ssh_port": "22"}
+    )
+    assert info.is_running
+    assert info.dph_total is None
+    assert info.disk_space_gb == 80.0
+    assert info.ssh_port == 22
+    assert info.ssh_host is None
