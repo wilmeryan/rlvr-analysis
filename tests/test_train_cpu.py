@@ -468,6 +468,8 @@ def test_svd_tracks_torch_readout_and_peft_reload(
     assert len(svd_rows) == 2 * len(EXPECTED_TARGETS) * N_LAYERS
     assert summary["steps"] == [2, 3]
     assert summary["readout"]["enabled"] is True
+    assert summary["readout"]["hidden_state_source"] == "base_model"
+    assert summary["readout"]["eval_rollouts_file"] == str(eval_dir / "rollouts.jsonl")
     assert summary["readout"]["n_prompts"] == 4
     assert summary["readout"]["n_matched_pass8_prompts"] == 4
     firing = summary["readout"]["firing_by_stratum"]
@@ -481,7 +483,28 @@ def test_svd_tracks_torch_readout_and_peft_reload(
     assert "Suppressed:" in md_text
     assert "`o_proj`" in md_text
     assert "`down_proj`" in md_text
+    assert "unadapted base model" in md_text
     assert "Prompt Firing Magnitude" in md_text
+
+    # 4b. Mismatched hidden dimension in --with-readout fails loudly instead of silent skip
+    from rlvr_analysis.autopsy.svd_tracks import run_logit_lens_and_prompt_readout
+
+    bad_svd = {
+        "base_model.model.model.layers.0.mlp.down_proj": (
+            np.ones((999, 2), dtype=np.float32),
+            np.ones((2,), dtype=np.float32),
+            np.ones((64, 2), dtype=np.float32),
+        )
+    }
+    with pytest.raises(ValueError, match="Hidden-size mismatch"):
+        run_logit_lens_and_prompt_readout(
+            final_svd=bad_svd,
+            hf_model_path=str(tiny_model_dir),
+            val_file=val_file,
+            run_name="svd_readout_run",
+            ws=ws,
+            max_prompts=2,
+        )
 
     # 5. Materialize surgical mute_track1_mid BF16 adapter & reload into real PeftModel
     mod_dir = Path("runs/mod_mute_mid")

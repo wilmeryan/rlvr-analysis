@@ -18,6 +18,7 @@ from typing import Any, overload
 import hydra
 import numpy as np
 import pandas as pd
+import yaml
 from omegaconf import DictConfig
 
 from rlvr_analysis.config import (
@@ -27,6 +28,7 @@ from rlvr_analysis.config import (
     WorkspacePaths,
     get_logger,
     is_null_like,
+    optional_path,
     verl_adapter_dir,
 )
 from rlvr_analysis.constants import (
@@ -445,9 +447,23 @@ def _aggregate_rows(rows: list[SvdModuleStepRow]) -> JsonRow:
         "abs_cos_u_step",
         "subspace_overlap_u_to_final",
     ):
-        keys = sorted(getattr(rows[0], dict_field).keys(), key=int)
+        all_keys = sorted(
+            {k for r in rows for k in getattr(r, dict_field)},
+            key=int,
+        )
         out[dict_field] = {
-            k: round(sum(getattr(r, dict_field).get(k, 0.0) for r in rows) / n, 6) for k in keys
+            k: round(
+                sum(vals) / len(vals),
+                6,
+            )
+            for k in all_keys
+            if (
+                vals := [
+                    getattr(r, dict_field)[k]
+                    for r in rows
+                    if k in getattr(r, dict_field) and getattr(r, dict_field)[k] is not None
+                ]
+            )
         }
 
     a0_cos = [r.raw_a_cos_to_a0 for r in rows if r.raw_a_cos_to_a0 is not None]
@@ -543,33 +559,95 @@ def compare_svd_runs(
     return rows, summary
 
 
+def _load_run_resolved_config(run_dir: Path) -> dict[str, Any]:
+    """Read `runs/<run>/config_resolved.yaml` when present so readout defaults match the run."""
+    cfg_file = RunPaths.coerce(run_dir).config_resolved_file
+    if not cfg_file.exists():
+        return {}
+    try:
+        loaded = yaml.safe_load(cfg_file.read_text(encoding=TEXT_ENCODING))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def _find_eval_pass8_by_prompt(
     run_name: str,
     ws: WorkspacePaths,
-) -> dict[str, tuple[int, int]]:
-    """Optionally locate existing `n=8` eval rollouts for `run_name` and return `{pid: (n, c)}`."""
-    candidates: list[Path] = []
-    if ws.evals_dir.exists():
-        for d in sorted(ws.evals_dir.glob(f"*{run_name}*_n8")):
+    *,
+    final_step: int | None = None,
+    eval_rollouts_path: Path | None = None,
+    min_samples: int = 8,
+) -> tuple[dict[str, tuple[int, int]], Path | None]:
+    """Locate the unmasked `n>=8` eval rollouts for `(run_name, final_step)` and return `(counts, path)`.
+
+    Matches exact run-name boundaries (never matching `s10` for `s1`), excludes masked
+    knockouts (`_drop_*` / `_keep_*`), sorts steps numerically (`step_200` > `step_50`),
+    and never falls back to `n=1` training `rollouts_eval/` dumps.
+    """
+    chosen_file: Path | None = None
+    if eval_rollouts_path is not None:
+        if not eval_rollouts_path.exists():
+            raise FileNotFoundError(f"Explicit eval rollouts file not found: {eval_rollouts_path}")
+        chosen_file = eval_rollouts_path
+    elif ws.evals_dir.exists():
+        eval_re = re.compile(
+            rf"^(?P<task>[^_]+)_{re.escape(run_name)}_"
+            rf"(?:step_(?P<step>\d+)|(?P<final>final))_n(?P<n>\d+)$"
+        )
+        ranked: list[tuple[int, int, int, str, Path]] = []
+        for d in sorted(ws.evals_dir.iterdir()):
+            if not d.is_dir():
+                continue
+            m = eval_re.match(d.name)
+            if not m:
+                continue
+            n_val = int(m.group("n"))
+            if n_val < min_samples:
+                continue
             rf = d / "rollouts.jsonl"
-            if rf.exists():
-                candidates.append(rf)
-    run_eval_dir = ws.run(run_name).rollouts_eval_dir
-    if run_eval_dir.exists():
-        candidates.extend(sorted(run_eval_dir.glob("*.jsonl")))
-    if not candidates:
-        return {}
+            if not rf.exists():
+                continue
+            if m.group("final") is not None:
+                step_num = final_step if final_step is not None else 10**9
+                is_exact_final = 1
+            else:
+                step_num = int(m.group("step"))
+                is_exact_final = 1 if (final_step is not None and step_num == final_step) else 0
+            ranked.append((is_exact_final, step_num, n_val, d.name, rf))
+
+        if ranked:
+            ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+            chosen_file = ranked[-1][4]
+
+    if chosen_file is None:
+        return {}, None
 
     counts: dict[str, list[float]] = defaultdict(list)
-    for rec in iter_jsonl(candidates[-1], skip_invalid=True):
+    for rec in iter_jsonl(chosen_file, skip_invalid=True):
         pid = rec.get(RolloutKey.PROMPT_ID)
         if pid is not None:
             counts[str(pid)].append(rollout_score(rec))
-    return {
+
+    valid_counts = {
         pid: (len(scores), sum(1 for s in scores if is_pass(s)))
         for pid, scores in counts.items()
-        if scores
+        if len(scores) >= min_samples
     }
+    if not valid_counts:
+        logger.warning(
+            "Eval rollouts file %s has no prompts with >= %d samples; skipping pass@8 firing join.",
+            chosen_file,
+            min_samples,
+        )
+        return {}, None
+    logger.info(
+        "Joined readout firing magnitudes against %s (%d prompts with >= %d samples).",
+        chosen_file,
+        len(valid_counts),
+        min_samples,
+    )
+    return valid_counts, chosen_file
 
 
 def run_logit_lens_and_prompt_readout(
@@ -579,11 +657,14 @@ def run_logit_lens_and_prompt_readout(
     val_file: Path | None,
     run_name: str,
     ws: WorkspacePaths,
+    final_step: int | None = None,
+    eval_rollouts_path: Path | None = None,
     max_prompts: int = 32,
 ) -> tuple[str, JsonRow]:
-    """Compute sign-aligned frozen-`lm_head` logit-lens tokens and prompt firing magnitudes.
+    """Compute sign-aligned frozen-`lm_head` logit-lens tokens and base-model prompt firing magnitudes.
 
-    Requires `torch` and `transformers` (and accessible base model weights at `hf_model_path`).
+    Note: `h_last(x)` inputs to `o_proj` and `down_proj` are captured from the unadapted base
+    model (first-order `ΔW h_base(x)` readout). Requires `torch` and `transformers`.
     """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -597,10 +678,29 @@ def run_logit_lens_and_prompt_readout(
 
     w_u = model.lm_head.weight.detach().float().cpu().numpy()  # [vocab, d_model]
 
+    residual_prefixes = sorted(
+        (p for p in final_svd if _layer_and_module(p)[1] in RESIDUAL_WRITING_MODULES),
+        key=lambda p: _layer_and_module(p),
+    )
+    for prefix in residual_prefixes:
+        u_dim = final_svd[prefix][0].shape[0]
+        if u_dim != w_u.shape[1]:
+            raise ValueError(
+                f"Hidden-size mismatch in --with-readout for '{prefix}': adapter u_k has dim "
+                f"{u_dim}, but base model '{hf_model_path}' lm_head.weight has dim {w_u.shape[1]}. "
+                f"Pass the matching model via `-o model=...` or `+svd.hf_model_path=...`."
+            )
+
     prompts_data: list[tuple[str, str]] = []
-    if val_file is not None and val_file.exists():
-        rows = load_dataset_rows(val_file)
-        prompts_data = [(r.extra_info.prompt_id, r.prompt_text) for r in rows[:max_prompts]]
+    if val_file is not None:
+        if val_file.exists():
+            rows = load_dataset_rows(val_file)
+            prompts_data = [(r.extra_info.prompt_id, r.prompt_text) for r in rows[:max_prompts]]
+        else:
+            logger.warning(
+                "Validation file %s not found for --with-readout; proceeding without prompt firing.",
+                val_file,
+            )
 
     # Capture last prompt token inputs h_last(x) to residual-writing modules (`o_proj`, `down_proj`).
     captured: dict[tuple[int, str], list[np.ndarray]] = defaultdict(list)
@@ -634,7 +734,12 @@ def run_logit_lens_and_prompt_readout(
         key: np.concatenate(arrs, axis=0) for key, arrs in captured.items() if arrs
     }
 
-    pass8_map = _find_eval_pass8_by_prompt(run_name, ws)
+    pass8_map, eval_rollouts_file = _find_eval_pass8_by_prompt(
+        run_name,
+        ws,
+        final_step=final_step,
+        eval_rollouts_path=eval_rollouts_path,
+    )
     prompt_strata: dict[str, str] = {}
     for pid, _text in prompts_data:
         if pid in pass8_map:
@@ -646,16 +751,22 @@ def run_logit_lens_and_prompt_readout(
             else:
                 prompt_strata[pid] = "frontier"
 
-    residual_prefixes = sorted(
-        (p for p in final_svd if _layer_and_module(p)[1] in RESIDUAL_WRITING_MODULES),
-        key=lambda p: _layer_and_module(p),
-    )
+    if prompts_data and pass8_map and not prompt_strata:
+        logger.warning(
+            "0 of %d prompts in %s matched prompt_ids in %s (possible task mismatch).",
+            len(prompts_data),
+            val_file,
+            eval_rollouts_file,
+        )
 
     md_lines: list[str] = [
         f"# Logit-Lens SVD Track Readout — `{run_name}`",
         "",
         f"- **Base model (`W_U` frozen):** `{hf_model_path}`",
+        "- **Prompt hidden states `h(x)`:** captured from unadapted base model (first-order `ΔW h_base(x)` readout)",
+        f"- **Validation file:** `{val_file}`",
         f"- **Prompts sampled for sign alignment & firing:** `{len(prompts_data)}`",
+        f"- **Eval `pass@8` rollouts file:** `{eval_rollouts_file}`",
         f"- **Matched eval pass@8 prompts:** `{len(prompt_strata)}`",
         "",
     ]
@@ -664,8 +775,6 @@ def run_logit_lens_and_prompt_readout(
     for prefix in residual_prefixes:
         layer, module = _layer_and_module(prefix)
         u_mat, s_vec, v_mat = final_svd[prefix]
-        if u_mat.shape[0] != w_u.shape[1]:
-            continue
         h_mat = h_by_key.get((layer, module))
         max_k = min(max(_READOUT_TRACKS), u_mat.shape[1])
 
@@ -702,6 +811,9 @@ def run_logit_lens_and_prompt_readout(
     readout_meta: JsonRow = {
         "enabled": True,
         "hf_model_path": hf_model_path,
+        "hidden_state_source": "base_model",
+        "val_file": str(val_file) if val_file is not None else None,
+        "eval_rollouts_file": str(eval_rollouts_file) if eval_rollouts_file is not None else None,
         "n_prompts": len(prompts_data),
         "n_matched_pass8_prompts": len(prompt_strata),
         "firing_by_stratum": {
@@ -762,6 +874,7 @@ def analyze_svd_trajectory(
     with_readout: bool = False,
     hf_model_path: str | None = None,
     val_file: Path | None = None,
+    eval_rollouts_path: Path | None = None,
     ws: WorkspacePaths | None = None,
     max_readout_prompts: int = 32,
 ) -> tuple[list[SvdModuleStepRow], JsonRow]:
@@ -840,15 +953,16 @@ def analyze_svd_trajectory(
                     abs_cos_u_final[k_key] = 0.0
                     abs_cos_v_final[k_key] = 0.0
 
-                if prev_entry is not None and idx < u_t.shape[1] and idx < prev_entry[0].shape[1]:
-                    abs_cos_u_prev[k_key] = _abs_cos_vec(
-                        u_t[:, idx],
-                        prev_entry[0][:, idx],
-                        float(s_t[idx]),
-                        float(prev_entry[1][idx]),
-                    )
-                else:
-                    abs_cos_u_prev[k_key] = 0.0
+                if prev_entry is not None:
+                    if idx < u_t.shape[1] and idx < prev_entry[0].shape[1]:
+                        abs_cos_u_prev[k_key] = _abs_cos_vec(
+                            u_t[:, idx],
+                            prev_entry[0][:, idx],
+                            float(s_t[idx]),
+                            float(prev_entry[1][idx]),
+                        )
+                    else:
+                        abs_cos_u_prev[k_key] = 0.0
 
                 sub_ov_final[k_key] = _subspace_overlap_topk(u_t, u_final, k, frob_t, frob_T)
 
@@ -954,6 +1068,8 @@ def analyze_svd_trajectory(
             val_file=val_file,
             run_name=run_paths.root.name,
             ws=ws or WorkspacePaths(),
+            final_step=final_step,
+            eval_rollouts_path=eval_rollouts_path,
             max_prompts=max_readout_prompts,
         )
         summary["readout"] = readout_meta
@@ -982,20 +1098,45 @@ def main(cfg: DictConfig) -> None:
     svd_cfg = cfg.get("svd", {}) or {}
     raw_run = svd_cfg.get("run")
     run_name = DEFAULT_SOURCE_RUN if is_null_like(raw_run, blank_is_null=True) else str(raw_run)
+    run_dir = ws.run(run_name).root
     raw_compare = svd_cfg.get("compare_run")
     compare_dir = (
         None if is_null_like(raw_compare, blank_is_null=True) else ws.run(str(raw_compare)).root
     )
     with_readout = bool(svd_cfg.get("with_readout", False))
     max_readout_prompts = int(svd_cfg.get("max_readout_prompts", 32))
-    val_file = Path(str(cfg.task.val_file)) if cfg.task.get("val_file") else None
+    eval_rollouts_path = optional_path(svd_cfg.get("eval_rollouts"))
+
+    # Prefer the run's own `config_resolved.yaml` for model/val_file unless explicitly overridden.
+    resolved = _load_run_resolved_config(run_dir)
+    resolved_model = (resolved.get("model") or {}).get("hf_path")
+    resolved_val = (resolved.get("task") or {}).get("val_file")
+
+    explicit_model = svd_cfg.get("hf_model_path")
+    if not is_null_like(explicit_model, blank_is_null=True):
+        hf_model_path = str(explicit_model)
+    elif resolved_model:
+        hf_model_path = str(resolved_model)
+    else:
+        hf_model_path = str(cfg.model.hf_path)
+
+    explicit_val = optional_path(svd_cfg.get("val_file"))
+    if explicit_val is not None:
+        val_file: Path | None = explicit_val
+    elif resolved_val:
+        val_file = Path(str(resolved_val))
+    elif cfg.task.get("val_file"):
+        val_file = Path(str(cfg.task.val_file))
+    else:
+        val_file = None
 
     analyze_svd_trajectory(
-        ws.run(run_name).root,
+        run_dir,
         compare_run_dir=compare_dir,
         with_readout=with_readout,
-        hf_model_path=str(cfg.model.hf_path),
+        hf_model_path=hf_model_path,
         val_file=val_file,
+        eval_rollouts_path=eval_rollouts_path,
         ws=ws,
         max_readout_prompts=max_readout_prompts,
     )

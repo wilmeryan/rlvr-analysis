@@ -37,8 +37,12 @@ from rlvr_analysis.constants import (
     HYDRA_CONFIG_NAME,
     SUMMARY_FILENAME,
     SVD_BRIDGE_CHORD_SCALE,
+    SVD_BRIDGE_MIN_SAMPLES,
+    SVD_BRIDGE_NULL_SEED_OFFSET,
+    SVD_BRIDGE_NULL_VARIANT,
     TEXT_ENCODING,
     UNLOCKED_EXAMPLES_FILENAME,
+    VERL_ADAPTER_SUBDIR,
     BridgeStratum,
     FailureMode,
     LayerBand,
@@ -234,6 +238,15 @@ def build_modified_lora_adapter(
     }
 
 
+def bridge_adapter_tag(adapter_path: str | Path) -> str:
+    """Build a collision-free bridge output tag, unwrapping `.../actor/lora_adapter`."""
+    path = Path(str(adapter_path))
+    sub_parts = VERL_ADAPTER_SUBDIR.parts
+    if len(path.parts) > len(sub_parts) and path.parts[-len(sub_parts) :] == sub_parts:
+        path = path.parents[len(sub_parts) - 1]
+    return eval_adapter_tag(path)
+
+
 def stratify_prompts_by_full_counts(
     full_correct_counts: dict[str, int],
     n_samples: int,
@@ -245,6 +258,11 @@ def stratify_prompts_by_full_counts(
     - `frontier`: `1/8 .. 3/8`
     - `trap_0of8`: `0/8`
     """
+    if int(n_samples) < SVD_BRIDGE_MIN_SAMPLES:
+        raise ValueError(
+            f"eval_svd_bridge requires n_samples >= {SVD_BRIDGE_MIN_SAMPLES} so pass@8 and "
+            f"trap_0of8 strata are well-defined; got n_samples={n_samples}."
+        )
     routine_min = max(1, (int(n_samples) + 1) // 2)
     strata: dict[str, BridgeStratum] = {}
     for pid, n_corr in full_correct_counts.items():
@@ -311,8 +329,12 @@ def evaluate_bridge_results(
     track1_scale: float,
     chord_scale: float,
     n_samples: int,
+    sampling_temperature: float = 1.0,
+    sampling_top_p: float = 1.0,
+    sampling_seed: int | None = None,
+    null_sampling_seed: int | None = None,
 ) -> tuple[SvdBridgeSummary, str]:
-    """Compute stratified bridge metrics, unlocked fraction, oracle ceiling, and side-by-side MD."""
+    """Compute stratified bridge metrics, null-controlled unlocked fraction, oracle ceiling, and MD."""
     if SvdBridgeVariant.FULL.value not in rollouts_by_variant:
         raise ValueError(f"Missing required '{SvdBridgeVariant.FULL.value}' variant rollouts")
 
@@ -337,9 +359,9 @@ def evaluate_bridge_results(
         for stratum in BridgeStratum
     }
 
+    variant_keys = [*(v.value for v in _ALL_VARIANTS), SVD_BRIDGE_NULL_VARIANT]
     variant_summaries: dict[str, SvdBridgeVariantSummary] = {}
-    for var in _ALL_VARIANTS:
-        v_key = var.value
+    for v_key in variant_keys:
         if v_key not in by_variant_prompt:
             continue
         v_grouped = by_variant_prompt[v_key]
@@ -352,45 +374,73 @@ def evaluate_bridge_results(
             },
         )
 
-    # Unlocked traps & oracle per-prompt routed upper bound: max(full, mute_track1_mid) per prompt.
+    # Unlocked traps & oracle per-prompt routed upper bound: max(full, candidate) per prompt.
     mid_grouped = by_variant_prompt.get(SvdBridgeVariant.MUTE_TRACK1_MID.value, {})
+    null_grouped = by_variant_prompt.get(SVD_BRIDGE_NULL_VARIANT)
     trap_ids = prompts_by_stratum[BridgeStratum.TRAP_0OF8]
-    unlocked_ids: list[str] = []
-    for pid in trap_ids:
-        mid_recs = mid_grouped.get(pid, [])
-        if any(is_pass(r.reward) for r in mid_recs):
-            unlocked_ids.append(pid)
-
+    unlocked_ids = [
+        pid for pid in trap_ids if any(is_pass(r.reward) for r in mid_grouped.get(pid, []))
+    ]
     unlocked_count = len(unlocked_ids)
     unlocked_frac = (unlocked_count / len(trap_ids)) if trap_ids else 0.0
 
-    def _oracle_pass_rates(pids: list[str]) -> dict[str, float]:
+    def _oracle_pass_rates(
+        pids: list[str],
+        alt_grouped: dict[str, list[EvalRolloutRecord]],
+    ) -> dict[str, float]:
         if not pids:
             return {"pass@1": 0.0, "pass@8": 0.0}
         p1_list: list[float] = []
         p8_list: list[float] = []
         for pid in pids:
             f_recs = full_grouped.get(pid, [])
-            m_recs = mid_grouped.get(pid, [])
+            a_recs = alt_grouped.get(pid, [])
             n_f = len(f_recs)
-            n_m = len(m_recs)
+            n_a = len(a_recs)
             c_f = sum(1 for r in f_recs if is_pass(r.reward))
-            c_m = sum(1 for r in m_recs if is_pass(r.reward))
+            c_a = sum(1 for r in a_recs if is_pass(r.reward))
             p1_f = pass_at_k(n_f, c_f, 1) if n_f > 0 else 0.0
-            p1_m = pass_at_k(n_m, c_m, 1) if n_m > 0 else 0.0
+            p1_a = pass_at_k(n_a, c_a, 1) if n_a > 0 else 0.0
             p8_f = pass_at_k(n_f, c_f, min(8, n_f)) if n_f > 0 else 0.0
-            p8_m = pass_at_k(n_m, c_m, min(8, n_m)) if n_m > 0 else 0.0
-            p1_list.append(max(p1_f, p1_m))
-            p8_list.append(max(p8_f, p8_m))
+            p8_a = pass_at_k(n_a, c_a, min(8, n_a)) if n_a > 0 else 0.0
+            p1_list.append(max(p1_f, p1_a))
+            p8_list.append(max(p8_f, p8_a))
         return {
             "pass@1": sum(p1_list) / len(p1_list),
             "pass@8": sum(p8_list) / len(p8_list),
         }
 
-    oracle_overall = _oracle_pass_rates(prompt_order)
+    oracle_overall = _oracle_pass_rates(prompt_order, mid_grouped)
     oracle_by_stratum = {
-        stratum.value: _oracle_pass_rates(prompts_by_stratum[stratum]) for stratum in BridgeStratum
+        stratum.value: _oracle_pass_rates(prompts_by_stratum[stratum], mid_grouped)
+        for stratum in BridgeStratum
     }
+
+    null_unlocked_count: int | None = None
+    null_unlocked_frac: float | None = None
+    net_unlocked_frac: float | None = None
+    null_oracle_p1: float | None = None
+    null_oracle_p8: float | None = None
+    net_oracle_p1: float | None = None
+    net_oracle_p8: float | None = None
+    null_oracle_by_stratum: dict[str, dict[str, float]] | None = None
+
+    if null_grouped is not None:
+        null_unlocked_ids = [
+            pid for pid in trap_ids if any(is_pass(r.reward) for r in null_grouped.get(pid, []))
+        ]
+        null_unlocked_count = len(null_unlocked_ids)
+        null_unlocked_frac = (null_unlocked_count / len(trap_ids)) if trap_ids else 0.0
+        net_unlocked_frac = unlocked_frac - null_unlocked_frac
+        null_overall = _oracle_pass_rates(prompt_order, null_grouped)
+        null_oracle_p1 = null_overall["pass@1"]
+        null_oracle_p8 = null_overall["pass@8"]
+        net_oracle_p1 = oracle_overall["pass@1"] - null_oracle_p1
+        net_oracle_p8 = oracle_overall["pass@8"] - null_oracle_p8
+        null_oracle_by_stratum = {
+            stratum.value: _oracle_pass_rates(prompts_by_stratum[stratum], null_grouped)
+            for stratum in BridgeStratum
+        }
 
     summary = SvdBridgeSummary(
         task=str(task),
@@ -400,14 +450,26 @@ def evaluate_bridge_results(
         track1_scale=float(track1_scale),
         chord_scale=float(chord_scale),
         n_samples=int(n_samples),
+        sampling_temperature=float(sampling_temperature),
+        sampling_top_p=float(sampling_top_p),
+        sampling_seed=sampling_seed,
+        null_sampling_seed=null_sampling_seed,
         n_prompts=len(prompt_order),
         stratum_counts={s.value: len(prompts_by_stratum[s]) for s in BridgeStratum},
         variants=variant_summaries,
         unlocked_count=unlocked_count,
         unlocked_frac=unlocked_frac,
+        null_unlocked_count=null_unlocked_count,
+        null_unlocked_frac=null_unlocked_frac,
+        net_unlocked_frac=net_unlocked_frac,
         oracle_routed_pass_at_1=oracle_overall["pass@1"],
         oracle_routed_pass_at_8=oracle_overall["pass@8"],
+        null_oracle_routed_pass_at_1=null_oracle_p1,
+        null_oracle_routed_pass_at_8=null_oracle_p8,
+        net_oracle_gain_pass_at_1=net_oracle_p1,
+        net_oracle_gain_pass_at_8=net_oracle_p8,
         oracle_routed_by_stratum=oracle_by_stratum,
+        null_oracle_routed_by_stratum=null_oracle_by_stratum,
     )
 
     # Build unlocked_examples.md side-by-side transcripts
@@ -416,9 +478,18 @@ def evaluate_bridge_results(
         "",
         f"- **Source adapter:** `{adapter}`",
         f"- **Middle band muted:** `L{mid_band[0]}–L{mid_band[1]}` (`track1_scale={track1_scale}`)",
-        f"- **Unlocked traps:** `{unlocked_count} / {len(trap_ids)}` ({unlocked_frac:.1%})",
-        "",
+        f"- **Unlocked traps (`mute_track1_mid`):** `{unlocked_count} / {len(trap_ids)}` ({unlocked_frac:.1%})",
     ]
+    if (
+        null_unlocked_count is not None
+        and null_unlocked_frac is not None
+        and net_unlocked_frac is not None
+    ):
+        md_lines.append(
+            f"- **Null control (`full` fresh repeat):** `{null_unlocked_count} / {len(trap_ids)}` "
+            f"({null_unlocked_frac:.1%}) -> **net unlocked:** `{net_unlocked_frac:+.1%}`"
+        )
+    md_lines.append("")
     if not unlocked_ids:
         md_lines.append(
             "_No `trap_0of8` prompts were unlocked by `mute_track1_mid` on this run._\n"
@@ -479,7 +550,11 @@ def main(cfg: DictConfig) -> None:
     dataset = load_dataset_rows(eval_path)
     prompts = [row.prompt_text for row in dataset]
 
-    n_samples = int(bridge_cfg.get("n_samples", 8))
+    n_samples = int(bridge_cfg.get("n_samples", SVD_BRIDGE_MIN_SAMPLES))
+    if n_samples < SVD_BRIDGE_MIN_SAMPLES:
+        raise ValueError(
+            f"eval_svd_bridge requires n_samples >= {SVD_BRIDGE_MIN_SAMPLES}; got {n_samples}."
+        )
     track1_scale = float(bridge_cfg.get("track1_scale", 0.0))
     chord_scale = float(bridge_cfg.get("chord_scale", SVD_BRIDGE_CHORD_SCALE))
     raw_mid_start = bridge_cfg.get("mid_start")
@@ -493,19 +568,84 @@ def main(cfg: DictConfig) -> None:
     ):
         mid_band = (int(raw_mid_start), int(raw_mid_end))
 
-    max_resp_tokens = int(cfg.model.max_response_tokens)
+    max_tokens_override = bridge_cfg.get("max_tokens")
+    if is_null_like(max_tokens_override):
+        max_tokens_override = cfg.eval.get("max_tokens")
+    max_resp_tokens = (
+        int(max_tokens_override)
+        if max_tokens_override is not None and not is_null_like(max_tokens_override)
+        else int(cfg.model.max_response_tokens)
+    )
+    raw_temp = bridge_cfg.get("temperature")
+    sampling_temp = (
+        float(raw_temp)
+        if raw_temp is not None and not is_null_like(raw_temp)
+        else float(cfg.eval.get("pass_k_temperature", 1.0))
+    )
+    raw_top_p = bridge_cfg.get("top_p")
+    sampling_top_p = (
+        float(raw_top_p) if raw_top_p is not None and not is_null_like(raw_top_p) else 1.0
+    )
+    raw_seed = bridge_cfg.get("seed")
+    sampling_seed = (
+        int(raw_seed)
+        if raw_seed is not None and not is_null_like(raw_seed)
+        else int(cfg.get("seed", 1))
+    )
+    null_sampling_seed = sampling_seed + SVD_BRIDGE_NULL_SEED_OFFSET
+
     stop_strs, include_stop = stop_strings_for_template(tpl)
     sp = SamplingParams(
         n=n_samples,
-        temperature=1.0,
-        top_p=1.0,
+        temperature=sampling_temp,
+        top_p=sampling_top_p,
         max_tokens=max_resp_tokens,
         stop=stop_strs,
         include_stop_str_in_output=include_stop,
+        seed=sampling_seed,
+    )
+    sp_null = SamplingParams(
+        n=n_samples,
+        temperature=sampling_temp,
+        top_p=sampling_top_p,
+        max_tokens=max_resp_tokens,
+        stop=stop_strs,
+        include_stop_str_in_output=include_stop,
+        seed=null_sampling_seed,
     )
 
     rollouts_by_variant: dict[str, list[EvalRolloutRecord]] = {}
     resolved_mid_band: tuple[int, int] = (10, 26)
+
+    def _grade_outputs(outputs: list[Any]) -> list[EvalRolloutRecord]:
+        records: list[EvalRolloutRecord] = []
+        for row, out in zip(dataset, outputs, strict=True):
+            info = row.extra_info
+            for s_idx, cand in enumerate(out.outputs):
+                res = verify_completion(task.value, cand.text, row.reward_model.ground_truth)
+                tok_len = len(cand.token_ids)
+                stop_reason = str(cand.finish_reason)
+                mode = tag_failure_mode(
+                    cand.text,
+                    res.score,
+                    stop_reason=stop_reason,
+                    completion_len=tok_len,
+                    max_tokens=max_resp_tokens,
+                )
+                records.append(
+                    EvalRolloutRecord(
+                        prompt_id=info.prompt_id,
+                        difficulty=info.difficulty,
+                        sample_idx=s_idx,
+                        completion=cand.text,
+                        reward=res.score,
+                        parse_ok=res.parse_ok,
+                        completion_len=tok_len,
+                        stop_reason=stop_reason,
+                        failure_mode=mode,
+                    )
+                )
+        return records
 
     with tempfile.TemporaryDirectory(prefix=_BRIDGE_TMP_PREFIX) as tmp_root:
         variant_dirs: dict[SvdBridgeVariant, Path] = {}
@@ -534,40 +674,32 @@ def main(cfg: DictConfig) -> None:
             max_model_len=int(cfg.model.max_prompt_tokens) + max_resp_tokens,
         )
 
+        full_lora_req: Any = None
         for lora_id, var in enumerate(_ALL_VARIANTS, start=1):
             lora_req = LoRARequest(var.value, lora_id, str(variant_dirs[var]))
+            if var is SvdBridgeVariant.FULL:
+                full_lora_req = lora_req
             logger.info(
-                "Evaluating variant '%s' (%d prompts x n=%d)...", var.value, len(prompts), n_samples
+                "Evaluating variant '%s' (%d prompts x n=%d, seed=%d)...",
+                var.value,
+                len(prompts),
+                n_samples,
+                sampling_seed,
             )
             outputs = llm.generate(prompts, sp, lora_request=lora_req)
-            records: list[EvalRolloutRecord] = []
-            for row, out in zip(dataset, outputs, strict=True):
-                info = row.extra_info
-                for s_idx, cand in enumerate(out.outputs):
-                    res = verify_completion(task.value, cand.text, row.reward_model.ground_truth)
-                    tok_len = len(cand.token_ids)
-                    stop_reason = str(cand.finish_reason)
-                    mode = tag_failure_mode(
-                        cand.text,
-                        res.score,
-                        stop_reason=stop_reason,
-                        completion_len=tok_len,
-                        max_tokens=max_resp_tokens,
-                    )
-                    records.append(
-                        EvalRolloutRecord(
-                            prompt_id=info.prompt_id,
-                            difficulty=info.difficulty,
-                            sample_idx=s_idx,
-                            completion=cand.text,
-                            reward=res.score,
-                            parse_ok=res.parse_ok,
-                            completion_len=tok_len,
-                            stop_reason=stop_reason,
-                            failure_mode=mode,
-                        )
-                    )
-            rollouts_by_variant[var.value] = records
+            rollouts_by_variant[var.value] = _grade_outputs(outputs)
+
+        # Null control: fresh independent draw of `full` (same loaded LoRA, distinct seed)
+        # to measure regression-to-the-mean on `trap_0of8` and baseline `max(full, full_null)`.
+        logger.info(
+            "Evaluating null control '%s' (%d prompts x n=%d, seed=%d)...",
+            SVD_BRIDGE_NULL_VARIANT,
+            len(prompts),
+            n_samples,
+            null_sampling_seed,
+        )
+        null_outputs = llm.generate(prompts, sp_null, lora_request=full_lora_req)
+        rollouts_by_variant[SVD_BRIDGE_NULL_VARIANT] = _grade_outputs(null_outputs)
 
     summary, unlocked_md = evaluate_bridge_results(
         dataset,
@@ -579,9 +711,13 @@ def main(cfg: DictConfig) -> None:
         track1_scale=track1_scale,
         chord_scale=chord_scale,
         n_samples=n_samples,
+        sampling_temperature=sampling_temp,
+        sampling_top_p=sampling_top_p,
+        sampling_seed=sampling_seed,
+        null_sampling_seed=null_sampling_seed,
     )
 
-    tag = eval_adapter_tag(adapter_path)
+    tag = bridge_adapter_tag(adapter_path)
     out_override = optional_path(bridge_cfg.get("out_dir"))
     out_dir = out_override if out_override is not None else ws.svd_bridge_dir(task=task, tag=tag)
     out_dir.mkdir(parents=True, exist_ok=True)

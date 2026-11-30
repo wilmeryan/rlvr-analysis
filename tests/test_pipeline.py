@@ -2230,7 +2230,7 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
 
     # 3. Mock vLLM (LLM, SamplingParams, LoRARequest) to verify single-load multi-LoRA execution
     llm_init_calls: list[dict[str, object]] = []
-    seen_loras: list[tuple[str, int, str]] = []
+    seen_loras: list[tuple[str, int, str, int | None]] = []
 
     def _gold_answer_text(gt_json: str) -> str:
         sol: dict[str, str] = json.loads(gt_json)
@@ -2241,18 +2241,20 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
 
     # Exact correct counts per (variant, prompt_idx) out of 8 samples:
     # prompt 0 -> routine_solved (full 6/8); prompt 1 -> frontier (full 2/8);
-    # prompt 2 -> trap_0of8 (full 0/8, unlocked by mute_track1_mid 3/8!)
+    # prompt 2 -> trap_0of8 (full 0/8, full_null 0/8, unlocked by mute_track1_mid 3/8!)
     hit_schedule: dict[str, list[int]] = {
         SvdBridgeVariant.FULL.value: [6, 2, 0],
+        "full_null": [6, 1, 0],
         SvdBridgeVariant.CHORD_0P4.value: [4, 1, 0],
         SvdBridgeVariant.MUTE_TRACK1_ALL.value: [2, 1, 1],
         SvdBridgeVariant.MUTE_TRACK1_MID.value: [5, 2, 3],
     }
 
     class _FakeSamplingParams:
-        def __init__(self, n: int = 1, **kwargs: object) -> None:
+        def __init__(self, n: int = 1, seed: int | None = None, **kwargs: object) -> None:
             self.kwargs = kwargs
             self.n = int(n)
+            self.seed = seed
 
     class _FakeLoRARequest:
         def __init__(self, lora_name: str, lora_int_id: int, lora_path: str) -> None:
@@ -2282,7 +2284,7 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
         ) -> list[_FakeOut]:
             assert lora_request is not None
             seen_loras.append(
-                (lora_request.lora_name, lora_request.lora_int_id, lora_request.lora_path)
+                (lora_request.lora_name, lora_request.lora_int_id, lora_request.lora_path, sp.seed)
             )
             # Verify materialized PEFT adapter on disk is complete and BF16
             ad_dir = Path(lora_request.lora_path)
@@ -2294,7 +2296,12 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
                 hdr = json.loads(fh.read(hlen))
             assert {m["dtype"] for k, m in hdr.items() if k != "__metadata__"} == {"BF16"}
 
-            hits = hit_schedule[lora_request.lora_name]
+            sched_key = (
+                "full_null"
+                if (lora_request.lora_name == "full" and sp.seed is not None and sp.seed > 100)
+                else lora_request.lora_name
+            )
+            hits = hit_schedule[sched_key]
             outs: list[_FakeOut] = []
             for p_idx in range(len(prompts)):
                 cands: list[_FakeCand] = []
@@ -2334,29 +2341,289 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
 
     eval_svd_bridge.main.__wrapped__(cfg)
 
-    # Single vLLM load with multi-LoRA enabled for all 4 variants
+    # Single vLLM load with multi-LoRA enabled (4 variants + 5th fresh null draw reusing full LoRA)
     assert len(llm_init_calls) == 1
     assert llm_init_calls[0]["enable_lora"] is True
     assert llm_init_calls[0]["max_loras"] == 4
     assert llm_init_calls[0]["max_lora_rank"] == 32
-    assert [name for name, _, _ in seen_loras] == [
-        "full",
-        "chord_0p4",
-        "mute_track1_all",
-        "mute_track1_mid",
+    assert [(name, seed) for name, _, _, seed in seen_loras] == [
+        ("full", 1),
+        ("chord_0p4", 1),
+        ("mute_track1_all", 1),
+        ("mute_track1_mid", 1),
+        ("full", 1001),
     ]
 
     out_dir = tmp_path / "runs" / "evals" / "svd_bridge_kk_post1_kk_r32_s1_step_500"
     summary = read_json(out_dir / "summary.json")
     assert summary["mid_band"] == [2, 3]
+    assert summary["sampling_seed"] == 1
+    assert summary["null_sampling_seed"] == 1001
     assert summary["stratum_counts"] == {"routine_solved": 1, "frontier": 1, "trap_0of8": 1}
     assert summary["unlocked_count"] == 1
     assert summary["unlocked_frac"] == 1.0
+    assert summary["null_unlocked_count"] == 0
+    assert summary["null_unlocked_frac"] == 0.0
+    assert summary["net_unlocked_frac"] == 1.0
     assert summary["oracle_routed_pass@8"] == 1.0
+    assert summary["null_oracle_routed_pass@8"] == round(2 / 3, 4)
+    assert summary["net_oracle_gain_pass@8"] == round(1 / 3, 4)
     assert summary["variants"]["full"]["by_stratum"]["trap_0of8"]["failure_modes"]["doom_loop"] == 8
+    assert "full_null" in summary["variants"]
 
-    for var in ("full", "chord_0p4", "mute_track1_all", "mute_track1_mid"):
+    for var in ("full", "full_null", "chord_0p4", "mute_track1_all", "mute_track1_mid"):
         assert len(read_jsonl(out_dir / f"rollouts_{var}.jsonl")) == 24
     unlocked_md = (out_dir / "unlocked_examples.md").read_text(encoding="utf-8")
     assert ds_rows[2].extra_info.prompt_id in unlocked_md
     assert ds_rows[0].extra_info.prompt_id not in unlocked_md
+    assert "Null control" in unlocked_md
+
+
+def test_svd_review_regressions_null_control_discovery_and_hydra_preservation(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    import numpy as np
+
+    from rlvr_analysis.autopsy.svd_tracks import (
+        _find_eval_pass8_by_prompt,
+        analyze_svd_trajectory,
+        discover_run_checkpoints,
+    )
+    from rlvr_analysis.config import WorkspacePaths
+    from rlvr_analysis.constants import (
+        FailureMode,
+        SafetensorsDtype,
+        SvdBridgeVariant,
+    )
+    from rlvr_analysis.eval.eval_svd_bridge import (
+        bridge_adapter_tag,
+        evaluate_bridge_results,
+        stratify_prompts_by_full_counts,
+    )
+    from rlvr_analysis.plots.svd_figures import _discover_bridge_summary
+    from rlvr_analysis.schemas import (
+        ChatMessage,
+        DatasetRow,
+        EvalRolloutRecord,
+        KKExtraInfo,
+        RewardModelSpec,
+    )
+    from rlvr_analysis.train.telemetry import save_safetensors_numpy
+
+    # 1. Binomial null-control regression test: two independent draws of the same policy
+    # must give raw unlocked_frac > 0 (selection bias) while net_unlocked_frac ≈ 0!
+    rng = np.random.default_rng(2026)
+    n_prompts = 400
+    probs = np.where(rng.random(n_prompts) < 0.30, 0.0, rng.uniform(0.05, 0.70, n_prompts))
+    ds_rows = [
+        DatasetRow(
+            data_source="kk",
+            prompt=[ChatMessage(role="user", content=f"Q{i}")],
+            prompt_text=f"Q{i}",
+            ability="logic",
+            reward_model=RewardModelSpec(ground_truth='{"A": "knight"}'),
+            extra_info=KKExtraInfo(
+                prompt_id=f"p{i:04d}",
+                split="val",
+                difficulty="n=5",
+                n_people=5,
+                signature=f"s{i}",
+                question=f"Q{i}",
+            ),
+        )
+        for i in range(n_prompts)
+    ]
+
+    def _sample_policy(p_vec: np.ndarray) -> list[EvalRolloutRecord]:
+        out: list[EvalRolloutRecord] = []
+        draws = rng.random((len(p_vec), 8)) < p_vec[:, None]
+        for idx, row in enumerate(ds_rows):
+            for s_idx in range(8):
+                ok = bool(draws[idx, s_idx])
+                out.append(
+                    EvalRolloutRecord(
+                        prompt_id=row.extra_info.prompt_id,
+                        difficulty="n=5",
+                        sample_idx=s_idx,
+                        completion="ok" if ok else "bad",
+                        reward=1.0 if ok else 0.0,
+                        parse_ok=ok,
+                        completion_len=50,
+                        stop_reason="stop",
+                        failure_mode=FailureMode.CORRECT if ok else FailureMode.CLEAN_WRONG,
+                    )
+                )
+        return out
+
+    null_summary, _ = evaluate_bridge_results(
+        ds_rows,
+        {
+            SvdBridgeVariant.FULL.value: _sample_policy(probs),
+            "full_null": _sample_policy(probs),
+            SvdBridgeVariant.MUTE_TRACK1_MID.value: _sample_policy(probs),
+        },
+        task="kk",
+        val_file="val.parquet",
+        adapter="runs/post1_kk_r32_s1/checkpoints/step_500",
+        mid_band=(10, 26),
+        track1_scale=0.0,
+        chord_scale=0.4,
+        n_samples=8,
+    )
+    assert null_summary.unlocked_frac > 0.03  # raw metric has positive selection bias
+    assert null_summary.null_unlocked_frac is not None
+    assert null_summary.null_unlocked_frac > 0.03
+    assert null_summary.net_unlocked_frac is not None
+    assert abs(null_summary.net_unlocked_frac) < 0.05  # bias-corrected net effect ≈ 0
+    assert null_summary.net_oracle_gain_pass_at_1 is not None
+    assert abs(null_summary.net_oracle_gain_pass_at_1) < 0.03
+    assert null_summary.net_oracle_gain_pass_at_8 is not None
+    assert abs(null_summary.net_oracle_gain_pass_at_8) < 0.03
+
+    # n_samples < 8 must be rejected loudly rather than mislabeling pass@n as pass@8 / trap_0of8
+    with pytest.raises(ValueError, match="n_samples >= 8"):
+        stratify_prompts_by_full_counts({"p0": 0}, n_samples=4)
+
+    # 2. Strict bridge summary discovery (no cross-run fallback, no s1/s10 collision, numeric sort)
+    assert (
+        bridge_adapter_tag("runs/post1_kk_r32_s1/checkpoints/step_200/actor/lora_adapter")
+        == "post1_kk_r32_s1_step_200"
+    )
+    ws = WorkspacePaths(runs_root=tmp_path / "runs")
+    (ws.evals_dir / "svd_bridge_kk_post1_kk_r32_s10_step_500").mkdir(parents=True)
+    (ws.evals_dir / "svd_bridge_kk_post1_kk_r32_s10_step_500" / "summary.json").write_text(
+        json.dumps({"task": "kk", "adapter": "runs/post1_kk_r32_s10/checkpoints/step_500"})
+    )
+    (ws.evals_dir / "svd_bridge_kk_other_run_step_500").mkdir(parents=True)
+    (ws.evals_dir / "svd_bridge_kk_other_run_step_500" / "summary.json").write_text(
+        json.dumps({"task": "kk", "adapter": "runs/other_run/checkpoints/step_500"})
+    )
+    assert _discover_bridge_summary("post1_kk_r32_s1", ws) is None
+
+    for step in (50, 200):
+        d = ws.evals_dir / f"svd_bridge_kk_post1_kk_r32_s1_step_{step}"
+        d.mkdir(parents=True)
+        (d / "summary.json").write_text(
+            json.dumps({"task": "kk", "adapter": f"runs/post1_kk_r32_s1/checkpoints/step_{step}"})
+        )
+    chosen_bridge = _discover_bridge_summary("post1_kk_r32_s1", ws)
+    assert chosen_bridge is not None
+    assert chosen_bridge.parent.name == "svd_bridge_kk_post1_kk_r32_s1_step_200"
+
+    # 3. _find_eval_pass8_by_prompt: exact run boundary, skips masked & n=1 rollouts_eval, numeric sort
+    def _write_eval_dump(path: Path, n_per_prompt: int, score: float) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps({"prompt_id": "p0", "sample_idx": s, "reward": score})
+            for s in range(n_per_prompt)
+        ]
+        path.write_text("\n".join(lines) + "\n")
+
+    _write_eval_dump(ws.evals_dir / "kk_post1_kk_r32_s1_step_50_n8" / "rollouts.jsonl", 8, 0.0)
+    _write_eval_dump(ws.evals_dir / "kk_post1_kk_r32_s1_step_200_n8" / "rollouts.jsonl", 8, 1.0)
+    _write_eval_dump(
+        ws.evals_dir / "kk_post1_kk_r32_s1_step_200_drop_attn_n8" / "rollouts.jsonl", 8, 0.0
+    )
+    _write_eval_dump(ws.evals_dir / "kk_post1_kk_r32_s10_step_500_n8" / "rollouts.jsonl", 8, 0.0)
+    # n=1 training eval under runs/<run>/rollouts_eval/ must NOT shadow n=8 eval!
+    _write_eval_dump(ws.run("post1_kk_r32_s1").rollouts_eval_dir / "500.jsonl", 1, 0.0)
+
+    pass8_map, chosen_eval = _find_eval_pass8_by_prompt("post1_kk_r32_s1", ws, final_step=200)
+    assert chosen_eval == ws.evals_dir / "kk_post1_kk_r32_s1_step_200_n8" / "rollouts.jsonl"
+    assert pass8_map == {"p0": (8, 8)}
+
+    # Even without final_step, numeric sorting picks step_200 over step_50
+    _, chosen_eval_auto = _find_eval_pass8_by_prompt("post1_kk_r32_s1", ws, final_step=None)
+    assert chosen_eval_auto == ws.evals_dir / "kk_post1_kk_r32_s1_step_200_n8" / "rollouts.jsonl"
+
+    # 4. global_step_* discovery, step_k precedence over global_step_k, final/ step from metrics.jsonl,
+    #    abs_cos_u_step == {} on first step, and Hydra training directory preservation
+    def _write_tiny_adapter(dst: Path, b_scale: float) -> None:
+        dst.mkdir(parents=True, exist_ok=True)
+        (dst / "adapter_config.json").write_text(
+            json.dumps({"r": 2, "lora_alpha": 32, "target_modules": ["down_proj"]})
+        )
+        p = "base_model.model.model.layers.0.mlp.down_proj"
+        save_safetensors_numpy(
+            {
+                f"{p}.lora_A.weight": np.eye(2, 8, dtype=np.float32),
+                f"{p}.lora_B.weight": b_scale * np.eye(8, 2, dtype=np.float32),
+            },
+            dst / "adapter_model.safetensors",
+            dtype=SafetensorsDtype.F32,
+        )
+
+    run_gs = ws.run("post1_kk_r32_s1")
+    _write_tiny_adapter(run_gs.checkpoints_dir / "step_10", b_scale=1.0)
+    _write_tiny_adapter(
+        run_gs.checkpoints_dir / "global_step_10" / "actor" / "lora_adapter", b_scale=9.0
+    )
+    _write_tiny_adapter(
+        run_gs.checkpoints_dir / "global_step_20" / "actor" / "lora_adapter", b_scale=2.0
+    )
+    _, discovered = discover_run_checkpoints(run_gs.root)
+    assert [s for s, _ in discovered] == [10, 20]
+    assert (
+        discovered[0][1] == run_gs.checkpoints_dir / "step_10"
+    )  # step_10 wins over global_step_10
+    assert discovered[1][1] == run_gs.checkpoints_dir / "global_step_20" / "actor" / "lora_adapter"
+
+    # SFT-style final/ infers step=64 from metrics.jsonl
+    run_sft = ws.run("post1_kk_sft_last_r32")
+    _write_tiny_adapter(run_sft.checkpoints_dir / "final", b_scale=1.5)
+    run_sft.metrics_file.write_text(
+        json.dumps({"step": 32, "sft_loss": 1.2})
+        + "\n"
+        + json.dumps({"step": 64, "sft_loss": 0.4})
+        + "\n"
+    )
+    _, sft_ckpts = discover_run_checkpoints(run_sft.root)
+    assert [s for s, _ in sft_ckpts] == [64]
+
+    # abs_cos_u_step is empty on first step (no fake 0.0), populated on second step
+    traj_rows, traj_sum = analyze_svd_trajectory(run_gs.root)
+    assert next(r for r in traj_rows if r.step == 10).abs_cos_u_step == {}
+    assert traj_sum["by_step"]["10"]["abs_cos_u_step"] == {}
+    assert traj_sum["by_step"]["20"]["abs_cos_u_step"]["1"] >= 0.99
+
+    # Hydra training config/overrides under runs/<run>/hydra/.hydra/ must never be overwritten!
+    hydra_dot = run_gs.root / "hydra" / ".hydra"
+    hydra_dot.mkdir(parents=True)
+    orig_overrides = "- +exp=post1_kk_r32\n- seed=1\n"
+    orig_cfg = "exp_name: post1_kk_r32_s1\n"
+    (hydra_dot / "overrides.yaml").write_text(orig_overrides)
+    (hydra_dot / "config.yaml").write_text(orig_cfg)
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rlvr_analysis.cli",
+            "svd-tracks",
+            "--run",
+            "post1_kk_r32_s1",
+            "-o",
+            f"runs_root={ws.runs_root}",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rlvr_analysis.cli",
+            "svd-plots",
+            "--run",
+            "post1_kk_r32_s1",
+            "--out-dir",
+            str(tmp_path / "figs_out"),
+            "-o",
+            f"runs_root={ws.runs_root}",
+        ],
+        check=True,
+    )
+    assert (hydra_dot / "overrides.yaml").read_text() == orig_overrides
+    assert (hydra_dot / "config.yaml").read_text() == orig_cfg

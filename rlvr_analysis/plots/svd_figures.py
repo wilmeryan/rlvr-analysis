@@ -10,6 +10,7 @@ Panel C: Per-problem bridge tradeoff (`full`, `chord_0p4`, `mute_track1_all`,
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from rlvr_analysis.constants import (
     RESIDUAL_WRITING_MODULES,
     SUMMARY_FILENAME,
     SVD_BRIDGE_DIRNAME,
+    SVD_BRIDGE_NULL_VARIANT,
     BridgeStratum,
     LayerBand,
     PlotSeries,
@@ -55,11 +57,14 @@ _BAND_COLORS: dict[LayerBand, str] = {
 }
 _VARIANT_STYLE: list[tuple[str, str, str]] = [
     (SvdBridgeVariant.FULL.value, "Full", PALETTE[PlotSeries.R32]),
+    (SVD_BRIDGE_NULL_VARIANT, "Full (fresh)", "#5b8ec9"),
     (SvdBridgeVariant.CHORD_0P4.value, "Chord 0.4×", PALETTE[PlotSeries.BASE]),
     (SvdBridgeVariant.MUTE_TRACK1_ALL.value, "Mute T1 (All)", PALETTE[PlotSeries.R1]),
     (SvdBridgeVariant.MUTE_TRACK1_MID.value, "Mute T1 (Mid)", PALETTE[PlotSeries.SFT]),
     ("oracle_routed", "Oracle Routed", "#6a4c93"),
 ]
+
+_BRIDGE_STEP_RE = re.compile(r"step_(\d+)$")
 
 
 def _extract_dict_col_mean(df: pd.DataFrame, col: str, key: str) -> float:
@@ -70,14 +75,69 @@ def _extract_dict_col_mean(df: pd.DataFrame, col: str, key: str) -> float:
     return float(np.mean(vals)) if vals else 0.0
 
 
+def _adapter_belongs_to_run(adapter_str: str, run_name: str) -> tuple[bool, int]:
+    """Check whether a saved `adapter` path belongs strictly to `run_name` and return its step."""
+    parts = Path(adapter_str).parts
+    for idx, part in enumerate(parts):
+        if part == "checkpoints" and idx > 0 and parts[idx - 1] == run_name:
+            ckpt_name = parts[idx + 1] if idx + 1 < len(parts) else ""
+            m = _BRIDGE_STEP_RE.match(ckpt_name)
+            step_num = int(m.group(1)) if m else (10**9 if ckpt_name == "final" else -1)
+            return True, step_num
+    return False, -1
+
+
 def _discover_bridge_summary(run_name: str, ws: WorkspacePaths) -> Path | None:
+    """Strictly locate the latest bridge `summary.json` for `run_name` (never falls back to other runs)."""
     if not ws.evals_dir.exists():
         return None
-    matches = sorted(ws.evals_dir.glob(f"{SVD_BRIDGE_DIRNAME}_*{run_name}*/{SUMMARY_FILENAME}"))
-    if matches:
-        return matches[-1]
-    any_bridge = sorted(ws.evals_dir.glob(f"{SVD_BRIDGE_DIRNAME}_*/{SUMMARY_FILENAME}"))
-    return any_bridge[-1] if any_bridge else None
+
+    name_re = re.compile(
+        rf"^{re.escape(SVD_BRIDGE_DIRNAME)}_(?P<task>[^_]+)_{re.escape(run_name)}"
+        rf"(?:_step_(?P<step>\d+)|(?P<final>_final))?$"
+    )
+    matches: list[tuple[int, str, Path]] = []
+    tasks_seen: set[str] = set()
+
+    for summary_file in sorted(ws.evals_dir.glob(f"{SVD_BRIDGE_DIRNAME}_*/{SUMMARY_FILENAME}")):
+        dir_name = summary_file.parent.name
+        m = name_re.match(dir_name)
+        matched = False
+        step_num = -1
+        task_label = ""
+        if m:
+            matched = True
+            task_label = m.group("task")
+            if m.group("step") is not None:
+                step_num = int(m.group("step"))
+            elif m.group("final") is not None:
+                step_num = 10**9
+        else:
+            try:
+                payload = read_json(summary_file)
+            except (OSError, ValueError):
+                continue
+            adapter_str = str(payload.get("adapter", ""))
+            belongs, parsed_step = _adapter_belongs_to_run(adapter_str, run_name)
+            if belongs:
+                matched = True
+                step_num = parsed_step
+                task_label = str(payload.get("task", ""))
+
+        if matched:
+            matches.append((step_num, dir_name, summary_file))
+            if task_label:
+                tasks_seen.add(task_label)
+
+    if not matches:
+        return None
+    if len(tasks_seen) > 1:
+        raise ValueError(
+            f"Multiple SVD bridge tasks ({sorted(tasks_seen)}) matched run '{run_name}' under "
+            f"{ws.evals_dir}; pass --bridge-summary explicitly to disambiguate."
+        )
+    matches.sort(key=lambda item: (item[0], item[1]))
+    return matches[-1][2]
 
 
 def _plot_panel_a(
@@ -255,11 +315,16 @@ def _plot_panel_c(
     oracle_by_stratum: dict[str, Any] = bridge_summary.get("oracle_routed_by_stratum", {})
     stratum_counts: dict[str, int] = bridge_summary.get("stratum_counts", {})
 
+    active_styles = [
+        (var_key, label, color)
+        for var_key, label, color in _VARIANT_STYLE
+        if var_key == "oracle_routed" or var_key in variants_map
+    ]
     x_centers = np.arange(len(strata_order), dtype=np.float64)
-    n_bars = len(_VARIANT_STYLE)
+    n_bars = max(len(active_styles), 1)
     bar_w = 0.78 / n_bars
 
-    for idx, (var_key, label, color) in enumerate(_VARIANT_STYLE):
+    for idx, (var_key, label, color) in enumerate(active_styles):
         offset = (idx - (n_bars - 1) / 2.0) * bar_w
         p1_vals: list[float] = []
         p8_vals: list[float] = []
@@ -344,6 +409,8 @@ def render_svd_bridge_figure(
     )
 
     resolved_bridge = bridge_summary_path
+    if resolved_bridge is not None and not resolved_bridge.exists():
+        raise FileNotFoundError(f"Explicit --bridge-summary file not found: {resolved_bridge}")
     if resolved_bridge is None and ws is not None:
         resolved_bridge = _discover_bridge_summary(run_paths.root.name, ws)
     bridge_summary: JsonRow | None = (

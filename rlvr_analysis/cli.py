@@ -403,6 +403,13 @@ def svd_tracks(
             help="Run frozen-lm_head logit-lens and prompt-firing readout",
         ),
     ] = False,
+    eval_rollouts: Annotated[
+        str | None,
+        typer.Option(
+            "--eval-rollouts",
+            help="Optional explicit n>=8 eval rollouts.jsonl path for --with-readout firing join",
+        ),
+    ] = None,
     override: Annotated[
         list[str] | None,
         typer.Option("--override", "-o", help="Extra Hydra override"),
@@ -412,10 +419,12 @@ def svd_tracks(
     _run_module(
         PipelineModule.SVD_TRACKS,
         [
-            hydra_override("exp_name", run),
+            "hydra.output_subdir=null",
+            "hydra.run.dir=${runs_root}/_hydra/svd_tracks",
             hydra_override("+svd.run", run),
             hydra_override("+svd.compare_run", compare_run),
             hydra_override("+svd.with_readout", with_readout),
+            hydra_override("+svd.eval_rollouts", eval_rollouts),
             *(override or []),
         ],
     )
@@ -430,7 +439,7 @@ def eval_svd_bridge(
         TaskName, typer.Option("--task", "-t", help="Task to evaluate (math | kk)")
     ] = TaskName.KK,
     n_samples: Annotated[
-        int, typer.Option("--n-samples", "-n", help="Samples per prompt (default 8)")
+        int, typer.Option("--n-samples", "-n", help="Samples per prompt (>= 8; default 8)")
     ] = 8,
     mid_start: Annotated[
         int | None,
@@ -445,6 +454,10 @@ def eval_svd_bridge(
     chord_scale: Annotated[
         float, typer.Option("--chord-scale", help="Global 1D chord scale (default 0.4)")
     ] = SVD_BRIDGE_CHORD_SCALE,
+    seed: Annotated[
+        int | None,
+        typer.Option("--seed", "-s", help="Sampling seed (null control uses seed + 1000)"),
+    ] = None,
     val_file: Annotated[
         str | None, typer.Option("--val-file", help="Optional custom validation parquet path")
     ] = None,
@@ -457,6 +470,8 @@ def eval_svd_bridge(
     _run_module(
         PipelineModule.EVAL_SVD_BRIDGE,
         [
+            "hydra.output_subdir=null",
+            "hydra.run.dir=${runs_root}/_hydra/eval_svd_bridge",
             hydra_override("task", task),
             hydra_override("+bridge.adapter_path", adapter),
             hydra_override("+bridge.n_samples", n_samples),
@@ -464,6 +479,7 @@ def eval_svd_bridge(
             hydra_override("+bridge.mid_end", mid_end),
             hydra_override("+bridge.track1_scale", track1_scale),
             hydra_override("+bridge.chord_scale", chord_scale),
+            hydra_override("+bridge.seed", seed),
             hydra_override("+bridge.val_file", val_file),
             *(override or []),
         ],
@@ -492,7 +508,8 @@ def svd_plots(
     _run_module(
         PipelineModule.SVD_PLOTS,
         [
-            hydra_override("exp_name", run),
+            "hydra.output_subdir=null",
+            "hydra.run.dir=${runs_root}/_hydra/svd_plots",
             hydra_override("+svd_plots.run", run),
             hydra_override("+svd_plots.bridge_summary", bridge_summary),
             hydra_override("+svd_plots.out_dir", out_dir),

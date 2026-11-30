@@ -278,7 +278,7 @@ class SvdBridgeVariantSummary(Record):
 
 
 class SvdBridgeSummary(Record):
-    """Full summary JSON contract for `rlvr eval-svd-bridge`."""
+    """Full summary JSON contract for `rlvr eval-svd-bridge` (including null control)."""
 
     task: str
     val_file: str
@@ -287,14 +287,30 @@ class SvdBridgeSummary(Record):
     track1_scale: float
     chord_scale: float
     n_samples: int
+    sampling_temperature: float = 1.0
+    sampling_top_p: float = 1.0
+    sampling_seed: int | None = None
+    null_sampling_seed: int | None = None
     n_prompts: int
     stratum_counts: dict[str, int]
     variants: dict[str, SvdBridgeVariantSummary]
     unlocked_count: int
     unlocked_frac: Rounded4
+    null_unlocked_count: int | None = None
+    null_unlocked_frac: Rounded4 | None = None
+    net_unlocked_frac: Rounded4 | None = None
     oracle_routed_pass_at_1: Rounded4 = Field(alias="oracle_routed_pass@1")
     oracle_routed_pass_at_8: Rounded4 = Field(alias="oracle_routed_pass@8")
+    null_oracle_routed_pass_at_1: Rounded4 | None = Field(
+        default=None, alias="null_oracle_routed_pass@1"
+    )
+    null_oracle_routed_pass_at_8: Rounded4 | None = Field(
+        default=None, alias="null_oracle_routed_pass@8"
+    )
+    net_oracle_gain_pass_at_1: Rounded4 | None = Field(default=None, alias="net_oracle_gain_pass@1")
+    net_oracle_gain_pass_at_8: Rounded4 | None = Field(default=None, alias="net_oracle_gain_pass@8")
     oracle_routed_by_stratum: dict[str, dict[str, Rounded4]]
+    null_oracle_routed_by_stratum: dict[str, dict[str, Rounded4]] | None = None
 
 
 # ---------------------------------------------------------------------------
