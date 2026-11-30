@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from rlvr_analysis.constants import (
     SUMMARY_FILENAME,
     TEXT_ENCODING,
     TRAIN_LOG_FILENAME,
+    TRAINED_FILENAME,
     VERL_ADAPTER_SUBDIR,
     VERL_GLOBAL_STEP_PREFIX,
     WANDB_RESUME_ALLOW,
@@ -54,6 +56,14 @@ _NULL_TOKEN = "none"
 _CFG_WANDB_PROJECT = "wandb_project"
 _CFG_WANDB_ENTITY = "wandb_entity"
 _TRUTHY_TOKENS = frozenset({"1", "true", "yes", "on"})
+_BLANK_SENSITIVE_ENV_VARS: tuple[str, ...] = (
+    EnvVar.CUDA_VISIBLE_DEVICES.value,
+    EnvVar.HF_HOME.value,
+    EnvVar.TORCH_HOME.value,
+    EnvVar.VLLM_CACHE_ROOT.value,
+    EnvVar.WANDB_DIR.value,
+    EnvVar.RAY_TMPDIR.value,
+)
 
 
 def is_null_like(value: Any, *, blank_is_null: bool = False) -> bool:
@@ -198,6 +208,10 @@ class RunPaths(_PathLayout):
     @property
     def lora_stats_file(self) -> Path:
         return self.root / "lora_stats.jsonl"
+
+    @property
+    def trained_file(self) -> Path:
+        return self.root / TRAINED_FILENAME
 
     @property
     def done_file(self) -> Path:
@@ -351,6 +365,10 @@ class EnvSettings(BaseSettings):
     @classmethod
     def _blank_falls_back_to_default(cls, v: Any, info: ValidationInfo) -> Any:
         if isinstance(v, str) and not v.strip() and info.field_name is not None:
+            if info.field_name == "vast_instance_id":
+                container_id = os.environ.get(EnvVar.VAST_CONTAINER_ID.value, "").strip()
+                if container_id:
+                    return container_id
             return cls.model_fields[info.field_name].default
         return v
 
@@ -446,13 +464,22 @@ class EnvSettings(BaseSettings):
         env_map.update({name: str(path) for name, path in self.resolved_cache_dirs().items()})
         return env_map
 
+    @staticmethod
+    def _merge_runtime_env(target: MutableMapping[str, str], runtime_env: dict[str, str]) -> None:
+        """Fill unset/blank keys from `runtime_env` and strip harmful blank GPU/cache vars."""
+        for k, v in runtime_env.items():
+            if not target.get(k, "").strip():
+                target[k] = v
+        for k in _BLANK_SENSITIVE_ENV_VARS:
+            if k in target and not target[k].strip():
+                target.pop(k, None)
+
     def apply_runtime_env(self, create_cache_dirs: bool = False) -> None:
-        """Populate unset `os.environ` keys from `.env`/defaults so in-process HF/vLLM/W&B calls see them."""
+        """Populate unset/blank `os.environ` keys from `.env`/defaults for in-process calls."""
         if create_cache_dirs:
             for path in self.resolved_cache_dirs().values():
                 path.mkdir(parents=True, exist_ok=True)
-        for k, v in self.to_runtime_env().items():
-            os.environ.setdefault(k, v)
+        self._merge_runtime_env(os.environ, self.to_runtime_env())
 
     def build_wandb_env(
         self,
@@ -481,8 +508,7 @@ class EnvSettings(BaseSettings):
 
     def build_subprocess_env(self, updates: dict[str, str] | None = None) -> dict[str, str]:
         env = os.environ.copy()
-        for k, v in self.to_runtime_env().items():
-            env.setdefault(k, v)
+        self._merge_runtime_env(env, self.to_runtime_env())
         if updates:
             env.update(updates)
         return env

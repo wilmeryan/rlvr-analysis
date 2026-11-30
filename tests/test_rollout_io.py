@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from rlvr_analysis.constants import SFT_IGNORE_LABEL_ID, ReplayMode
+from rlvr_analysis.constants import HF_SYNC_IGNORE_PATTERNS, SFT_IGNORE_LABEL_ID, ReplayMode
 from rlvr_analysis.io_utils import (
     iter_jsonl,
     list_rollout_files,
@@ -25,6 +25,7 @@ from rlvr_analysis.io_utils import (
 )
 from rlvr_analysis.schemas import (
     LoraMaskSummary,
+    ReplayRecord,
     rollout_completion,
     rollout_completion_len,
     rollout_failure_mode,
@@ -35,7 +36,9 @@ from rlvr_analysis.schemas import (
 from rlvr_analysis.train.launch_verl import compress_train_rollouts
 from rlvr_analysis.train.run_sft_replay import (
     _resolve_completion_eos_id,
+    _resolve_record_eos_id,
     build_sft_token_example,
+    is_truncated_rollout,
     load_rollout_steps,
     restore_prompt_special_tokens,
 )
@@ -83,6 +86,24 @@ def test_rollout_files_sort_numerically_across_plain_and_gzipped(tmp_path: Path)
     ]
     assert [p.name for p in list_rollout_files(tmp_path, include_gzipped=False)] == ["10.jsonl"]
     assert list_rollout_files(tmp_path / "missing") == []
+
+
+def test_list_rollout_files_deduplicates_plain_and_gzipped_copies(tmp_path: Path) -> None:
+    """If both `10.jsonl` and `10.jsonl.gz` exist (e.g., after HF pull), read step 10 only once."""
+    assert "**/rollouts_train/*.jsonl" in HF_SYNC_IGNORE_PATTERNS
+    _write_step(tmp_path, "10.jsonl", [{"input": "P10", "output": "old", "score": 0.0}])
+    _write_step(tmp_path, "10.jsonl.gz", [{"input": "P10", "output": "gz", "score": 1.0}])
+    _write_step(tmp_path, "11.jsonl", [{"input": "P11", "output": "new", "score": 1.0}])
+
+    files = list_rollout_files(tmp_path)
+    assert [p.name for p in files] == ["10.jsonl.gz", "11.jsonl"]
+    batches = load_rollout_steps(tmp_path, mode=ReplayMode.CHRONO)
+    assert [step for step, _ in batches] == [10, 11]
+    assert batches[0][1][0].completion == "gz"
+
+    metrics_path = tmp_path / "metrics.jsonl"
+    assert build_rollout_metrics_jsonl(tmp_path, metrics_path, group_size=1) == 2
+    assert [r["step"] for r in read_jsonl(metrics_path)] == [10, 11]
 
 
 def test_jsonl_roundtrip_plain_gzip_models_and_invalid_lines(tmp_path: Path) -> None:
@@ -251,6 +272,58 @@ def test_sft_example_truncation_keeps_inputs_and_labels_aligned(max_len: int) ->
 
 def test_sft_example_with_empty_completion_still_teaches_eos() -> None:
     assert build_sft_token_example([1, 2], [], eos_id=9, max_len=8) == ([1, 2, 9], [-100, -100, 9])
+
+
+def test_sft_truncated_rollouts_omit_eos_and_im_end_is_preserved(tmp_path: Path) -> None:
+    class _BaseTok:
+        eos_token_id = 151643
+        unk_token_id = None
+
+        @staticmethod
+        def convert_tokens_to_ids(tok: str) -> int:
+            return {"<|endoftext|>": 151643, "<|im_end|>": 151645}.get(tok, -1)
+
+    # Truncated by explicit stop_reason="length", logged completion_len, or hitting max_response_tokens
+    # (including a small margin for BPE re-tokenization drift on decoded verl text).
+    trunc_len = ReplayRecord(prompt="P", completion="cut off", score=0.0)
+    assert is_truncated_rollout(trunc_len, completion_len=2048, max_response_tokens=2048) is True
+    assert is_truncated_rollout(trunc_len, completion_len=2045, max_response_tokens=2048) is True
+    assert is_truncated_rollout(trunc_len, completion_len=2040, max_response_tokens=2048) is False
+
+    logged_trunc = ReplayRecord(prompt="P", completion="cut off", score=0.0, completion_len=2048)
+    assert is_truncated_rollout(logged_trunc, completion_len=2000, max_response_tokens=2048) is True
+
+    trunc_flag = ReplayRecord(prompt="P", completion="short", score=0.0, stop_reason="length")
+    assert is_truncated_rollout(trunc_flag, completion_len=10, max_response_tokens=2048) is True
+
+    inp, lab = build_sft_token_example(
+        prompt_ids=[1, 2], completion_ids=[3, 4, 5], eos_id=151643, max_len=64, append_eos=False
+    )
+    assert inp == [1, 2, 3, 4, 5]
+    assert lab == [-100, -100, 3, 4, 5]
+
+    # Explicit trailing <|im_end|> is preserved rather than relabeled to <|endoftext|>
+    _write_step(
+        tmp_path,
+        "1.jsonl",
+        [
+            {"input": "P", "output": "Done!<|im_end|>", "score": 1.0},
+            {"input": "P", "output": "Done!<|endoftext|>", "score": 1.0},
+            {"input": "P", "output": "Stripped", "score": 1.0, "stop_reason": "length"},
+        ],
+    )
+    ((_, recs),) = load_rollout_steps(tmp_path, mode=ReplayMode.LAST_BATCH)
+    tok = _BaseTok()
+    assert recs[0].trailing_eos == "<|im_end|>"
+    assert _resolve_record_eos_id(recs[0], tok, default_eos_id=151643) == 151645
+    assert is_truncated_rollout(recs[0], completion_len=2048, max_response_tokens=2048) is False
+
+    assert recs[1].trailing_eos == "<|endoftext|>"
+    assert _resolve_record_eos_id(recs[1], tok, default_eos_id=151643) == 151643
+
+    assert recs[2].trailing_eos is None
+    assert recs[2].stop_reason == "length"
+    assert is_truncated_rollout(recs[2], completion_len=10, max_response_tokens=2048) is True
 
 
 def test_resolve_completion_eos_uses_tokenizer_native_eos() -> None:

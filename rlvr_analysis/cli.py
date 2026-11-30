@@ -22,6 +22,7 @@ from rlvr_analysis.constants import (
     DEFAULT_SOURCE_RUN,
     DEFAULT_SSH_PORT,
     DEFAULT_SWEEP_FILE,
+    DONE_MARKER_TEXT,
     FORBIDDEN_LORA_TARGETS,
     JSONL_GZ_SUFFIX,
     NOTEBOOK_GLOB,
@@ -149,8 +150,24 @@ def sweep(
 
     ws = WorkspacePaths()
     for idx, entry in enumerate(runs, 1):
-        if ws.run(entry.exp_name).done_file.exists() and not dry_run:
+        run_paths = ws.run(entry.exp_name)
+        if run_paths.done_file.exists() and not dry_run:
             typer.echo(f"[{idx}/{len(runs)}] Skipping completed run: {entry.exp_name}")
+            continue
+        if run_paths.trained_file.exists() and not dry_run:
+            from rlvr_analysis.train.launch_verl import push_hf_with_retries
+
+            typer.echo(
+                f"[{idx}/{len(runs)}] Run already trained ({run_paths.trained_file}); "
+                f"retrying HF sync only: {entry.exp_name}"
+            )
+            settings = EnvSettings()
+            push_hf_with_retries(
+                lambda rp=run_paths, cfg_s=settings: sync_hf_artifacts(
+                    mode=SyncMode.PUSH, subpath=rp.root, settings=cfg_s, ws=ws
+                )
+            )
+            run_paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
             continue
 
         typer.echo(f"\n[{idx}/{len(runs)}] Sweep entry: {entry.exp_name}")
@@ -413,14 +430,33 @@ def watch(
     expected_runs: Annotated[
         int,
         typer.Option(
-            "--expected-runs", help="Optional target DONE count for sweep completion alert"
+            "--expected-runs",
+            help="Optional target DONE count (only fires when no run is active and GPU is idle)",
         ),
     ] = 0,
+    sweep_file: Annotated[
+        Path,
+        typer.Option("--sweep-file", help="Sweep YAML manifest used with --phase"),
+    ] = DEFAULT_SWEEP_FILE,
+    phase: Annotated[
+        str | None,
+        typer.Option(
+            "--phase",
+            help="Sweep phase whose exact run names must all have DONE (e.g. killswitch | lr_sweep | matrix)",
+        ),
+    ] = None,
+    run: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--run",
+            help="Explicit target run name(s) that must all have DONE (repeatable)",
+        ),
+    ] = None,
     auto_stop_on_done: Annotated[
         bool,
         typer.Option(
             "--auto-stop-on-done",
-            help="Stop Vast.ai instance via API once all --expected-runs have DONE",
+            help="Stop Vast.ai instance via API once all target runs have DONE and no run is active",
         ),
     ] = False,
     once: Annotated[
@@ -430,6 +466,18 @@ def watch(
     """Monitor a remote Vast.ai H100 instance from your laptop (API health, SSH step progress, idle burn)."""
     from rlvr_analysis.ops import watch_vast_instance
 
+    target_runs: list[str] = list(run or [])
+    if phase is not None:
+        if not sweep_file.exists():
+            typer.echo(f"Sweep file not found: {sweep_file}", err=True)
+            raise typer.Exit(code=1)
+        manifest = yaml.safe_load(sweep_file.read_text(encoding=TEXT_ENCODING))
+        entries = TypeAdapter(list[SweepEntry]).validate_python(manifest.get(phase) or [])
+        if not entries:
+            typer.echo(f"No runs found for phase '{phase}' in {sweep_file}", err=True)
+            raise typer.Exit(code=1)
+        target_runs.extend(e.exp_name for e in entries)
+
     rc = watch_vast_instance(
         instance_id=instance_id,
         ssh_target=ssh,
@@ -438,6 +486,7 @@ def watch(
         interval_sec=interval,
         stall_minutes=stall_minutes,
         expected_runs=expected_runs,
+        target_runs=target_runs or None,
         auto_stop_on_done=auto_stop_on_done,
         once=once,
     )

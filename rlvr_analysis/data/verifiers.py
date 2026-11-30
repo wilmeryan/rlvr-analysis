@@ -90,10 +90,8 @@ def _prepare_answer_regions(solution_str: str) -> tuple[str, str]:
 
 def verify_math(solution_str: str, ground_truth: str) -> VerifierResult:
     """Verify a MATH completion with HuggingFace `math-verify` symbolic equivalence."""
-    clean_str, region = _prepare_answer_regions(solution_str)
+    _clean_str, region = _prepare_answer_regions(solution_str)
     boxed = extract_last_boxed(region)
-    if boxed is None and region != clean_str:
-        boxed = extract_last_boxed(clean_str)
 
     if not boxed:
         return VerifierResult(score=0.0, parse_ok=False)
@@ -171,8 +169,6 @@ def verify_kk(solution_str: str, ground_truth: str | dict[str, Any]) -> Verifier
     if final_ans_match:
         candidates.append(region[final_ans_match[-1].start() :])
     candidates.append(region)
-    if region != clean_str:
-        candidates.append(clean_str)
 
     parsed: dict[str, str] = {}
     for cand in candidates:

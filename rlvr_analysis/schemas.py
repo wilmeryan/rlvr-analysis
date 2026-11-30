@@ -19,6 +19,7 @@ import pandas as pd
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from rlvr_analysis.constants import (
+    NO_PERTURBATION,
     REWARD_STYLE_RULE,
     TEXT_ENCODING,
     UNKNOWN_LABEL,
@@ -103,7 +104,7 @@ class KKExtraInfo(DatasetRecord):
     split: str
     difficulty: str
     n_people: int
-    perturbation: str
+    perturbation: str = NO_PERTURBATION
     signature: str
     question: str
 
@@ -234,6 +235,8 @@ class StepMetrics(SparseRecord):
     len_incorrect: Rounded1 | None
     reward_by_difficulty: dict[str, Rounded4] | None = None
     kl_sampler_learner: float | None = None
+    ppo_kl: float | None = None
+    rollout_probs_diff_mean: float | None = None
     entropy: float | None = None
     grad_norm: float | None = None
 
@@ -249,11 +252,14 @@ class SftStepMetrics(SparseRecord):
 
 
 class ReplayRecord(Record):
-    """An archived RL rollout prepared for MLE replay (special tokens restored, EOS stripped)."""
+    """An archived RL rollout prepared for MLE replay (special tokens restored, EOS split off)."""
 
     prompt: str
     completion: str
     score: float
+    stop_reason: str | None = None
+    trailing_eos: str | None = None
+    completion_len: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +435,8 @@ class RolloutKey:
     SAMPLE_IDX = "sample_idx"
     PROMPT_ID = "prompt_id"
     FAILURE_MODE = "failure_mode"
+    STOP_REASON = "stop_reason"
+    FINISH_REASON = "finish_reason"
 
 
 def _first_present(rec: JsonRow, keys: tuple[str, ...], default: Any) -> Any:

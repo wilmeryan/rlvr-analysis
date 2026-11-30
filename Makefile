@@ -6,11 +6,9 @@ RUFF ?= $(if $(HAS_UV),$(UV) run ruff,ruff)
 TY ?= $(if $(HAS_UV),$(UV) run ty,ty)
 RLVR ?= $(PYTHON) -m rlvr_analysis.cli
 
-# Load .env automatically if present
-ifneq (,$(wildcard .env))
-include .env
-export
-endif
+# `.env` is loaded & validated directly by `rlvr_analysis.config.EnvSettings` (pydantic-settings),
+# never via Make `include .env` + `export` (which would export blank optional keys like
+# `CUDA_VISIBLE_DEVICES=""` or `HF_HOME=""` and override the shell environment).
 
 INFRA ?= h100_1gpu
 TEMPLATE ?= qwen_math

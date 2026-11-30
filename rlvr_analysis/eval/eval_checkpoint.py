@@ -60,6 +60,18 @@ def _mean(values: list[int]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def eval_adapter_tag(adapter_path: str | Path | None) -> str:
+    """Build a collision-free eval tag (including the run name for `runs/<run>/checkpoints/<ckpt>`)."""
+    if is_null_like(adapter_path):
+        return BASE_EVAL_TAG
+    path = Path(str(adapter_path))
+    if path.parent.name == "checkpoints" and path.parent.parent.name:
+        return f"{path.parent.parent.name}_{path.name}"
+    if path.parent.name:
+        return f"{path.parent.name}_{path.name}"
+    return path.name
+
+
 def compute_pass_at_k_curve(
     counts: list[tuple[int, int]],
     ks: tuple[int, ...] = PASS_K_GRID,
@@ -152,11 +164,7 @@ def main(cfg: DictConfig) -> None:
         if tmp_mask_ctx is not None:
             tmp_mask_ctx.cleanup()
 
-    tag = (
-        f"{Path(str(adapter_path)).parent.name}_{Path(str(adapter_path)).name}"
-        if use_lora
-        else BASE_EVAL_TAG
-    )
+    tag = eval_adapter_tag(adapter_path)
     out_paths = EvalRunPaths(
         root=ws.eval_run_dir(
             task=task,

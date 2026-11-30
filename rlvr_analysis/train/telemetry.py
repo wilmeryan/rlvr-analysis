@@ -7,6 +7,7 @@ so all telemetry and pruning paths are fast and 100% unit-testable on CPU before
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
@@ -25,6 +26,8 @@ from rlvr_analysis.constants import (
     TEXT_ENCODING,
     UNKNOWN_LABEL,
     UNTAGGED_WRONG_LABEL,
+    VERL_GLOBAL_STEP_PREFIX,
+    VERL_LATEST_CKPT_FILENAME,
     WANDB_EVAL_TABLE_KEY,
     WANDB_RESUME_ALLOW,
     FailureMode,
@@ -65,7 +68,11 @@ _LORA_KEY_RE = re.compile(r"^(?P<prefix>.+?)\.lora_(?P<ab>[AB])(?:\.[^.]+)?\.wei
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(?P<layer>\d+)(?:\.|$)")
 _KK_N_RE = re.compile(r"You meet (\d+) inhabitants:", flags=re.IGNORECASE)
 _LOG_STEP_RE = re.compile(LOG_STEP_PATTERN, flags=re.IGNORECASE)
-_LOG_KV_RE = re.compile(r"([A-Za-z0-9_./-]+)\s*[:=]\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
+_LOG_KV_RE = re.compile(
+    r"([A-Za-z0-9_./-]+)\s*[:=]\s*"
+    r"(?:(?:np\.(?:float(?:16|32|64)|int(?:32|64))|torch\.tensor|tensor)\(\s*)?"
+    r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
+)
 
 _SAFETENSORS_HEADER_LEN_FORMAT = "<Q"
 _SAFETENSORS_HEADER_LEN_BYTES = 8
@@ -74,12 +81,17 @@ _NO_LAYER = -1
 _NORM_EPS = 1e-12
 _LAYER_RANGE_SEP = ":"
 
-# `verl` console metric names (matched exactly or as a `/`-suffix) -> canonical `metrics.jsonl` scalar
+# `verl` console metric names (matched exactly or as a `/`-suffix) -> canonical `metrics.jsonl` scalar.
+# Note: `actor/ppo_kl` is learner update KL (pi_old || pi_theta), NOT sampler-vs-learner KL.
 _LOG_KEY_ALIASES: dict[str, LogScalar] = {
-    "actor/ppo_kl": LogScalar.KL_SAMPLER_LEARNER,
+    "rollout_corr/kl": LogScalar.KL_SAMPLER_LEARNER,
+    "rollout_is/kl": LogScalar.KL_SAMPLER_LEARNER,
     "rollout/kl": LogScalar.KL_SAMPLER_LEARNER,
-    "actor/kl_loss": LogScalar.KL_SAMPLER_LEARNER,
     LogScalar.KL_SAMPLER_LEARNER.value: LogScalar.KL_SAMPLER_LEARNER,
+    "training/rollout_probs_diff_mean": LogScalar.ROLLOUT_PROBS_DIFF_MEAN,
+    LogScalar.ROLLOUT_PROBS_DIFF_MEAN.value: LogScalar.ROLLOUT_PROBS_DIFF_MEAN,
+    "actor/ppo_kl": LogScalar.PPO_KL,
+    LogScalar.PPO_KL.value: LogScalar.PPO_KL,
     "actor/entropy": LogScalar.ENTROPY,
     "actor/entropy_loss": LogScalar.ENTROPY,
     LogScalar.ENTROPY.value: LogScalar.ENTROPY,
@@ -308,13 +320,97 @@ def append_lora_stats_if_missing(
     return True
 
 
+def _is_valid_safetensors_file(path: Path) -> bool:
+    """Verify `.safetensors` header JSON and exact body byte length (catches half-written files)."""
+    try:
+        file_size = path.stat().st_size
+        if file_size <= _SAFETENSORS_HEADER_LEN_BYTES:
+            return False
+        with path.open("rb") as fh:
+            raw_len = fh.read(_SAFETENSORS_HEADER_LEN_BYTES)
+            if len(raw_len) != _SAFETENSORS_HEADER_LEN_BYTES:
+                return False
+            (header_len,) = struct.unpack(_SAFETENSORS_HEADER_LEN_FORMAT, raw_len)
+            if header_len <= 0 or _SAFETENSORS_HEADER_LEN_BYTES + header_len > file_size:
+                return False
+            header = json.loads(fh.read(header_len).decode(TEXT_ENCODING))
+    except (OSError, UnicodeDecodeError, ValueError, struct.error):
+        return False
+    if not isinstance(header, dict):
+        return False
+    max_end = 0
+    for key, meta in header.items():
+        if key == _SAFETENSORS_METADATA_KEY:
+            continue
+        if not isinstance(meta, dict):
+            return False
+        offsets = meta.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            return False
+        try:
+            begin, end = int(offsets[0]), int(offsets[1])
+        except (TypeError, ValueError):
+            return False
+        if begin < 0 or end < begin:
+            return False
+        max_end = max(max_end, end)
+    return max_end > 0 and file_size == _SAFETENSORS_HEADER_LEN_BYTES + header_len + max_end
+
+
+def _is_complete_adapter_dir(adapter_dir: Path) -> bool:
+    """True when `adapter_config.json` is valid JSON and `adapter_model.safetensors` is byte-complete."""
+    adapter = AdapterPaths(root=adapter_dir)
+    if not adapter.is_complete():
+        return False
+    try:
+        cfg_obj = read_json(adapter.config_file)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg_obj, dict):
+        return False
+    return _is_valid_safetensors_file(adapter.weights_file)
+
+
+def _atomic_copy_dir(src: Path, dst: Path) -> None:
+    """Copy `src` into `dst` via a sibling temp directory so `dst` never appears half-copied."""
+    tmp_dst = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    if tmp_dst.exists():
+        shutil.rmtree(tmp_dst, ignore_errors=True)
+    try:
+        shutil.copytree(src, tmp_dst)
+        os.replace(tmp_dst, dst)
+    except Exception:
+        shutil.rmtree(tmp_dst, ignore_errors=True)
+        raise
+
+
+def _read_committed_verl_step(ckpt_dir: Path) -> int | None:
+    """Read `verl`'s atomic `latest_checkpointed_iteration.txt` marker if valid and present."""
+    marker = ckpt_dir / VERL_LATEST_CKPT_FILENAME
+    if not marker.exists():
+        return None
+    try:
+        step = int(marker.read_text(encoding=TEXT_ENCODING).strip())
+    except (OSError, ValueError):
+        return None
+    return step if (ckpt_dir / f"{VERL_GLOBAL_STEP_PREFIX}{step}").is_dir() else None
+
+
 def archive_and_prune_checkpoints(
     ckpt_dir: Path,
     milestone_steps: set[int],
     lora_stats_path: Path | None = None,
     is_final: bool = False,
+    require_verl_marker: bool = False,
 ) -> list[int]:
-    """Archive milestone PEFT adapters, log LoRA stats, and bound FSDP/optimizer disk usage."""
+    """Archive milestone PEFT adapters, log LoRA stats, and bound FSDP/optimizer disk usage.
+
+    Never deletes an older `global_step_<k>` while a newer `global_step_<m>` is still being
+    written: when `verl`'s `latest_checkpointed_iteration.txt` is present, only steps strictly
+    below that committed step are pruned. When `require_verl_marker=True` (used by live `verl`
+    polling), nothing is archived or pruned until the marker exists; otherwise, only steps
+    strictly below the highest checkpoint with a byte-complete PEFT adapter are pruned.
+    """
     if not ckpt_dir.exists():
         return []
 
@@ -323,39 +419,54 @@ def archive_and_prune_checkpoints(
     if not step_pairs:
         return []
 
-    max_step, max_dir = step_pairs[-1]
+    marker_exists = (ckpt_dir / VERL_LATEST_CKPT_FILENAME).exists()
+    if marker_exists:
+        safe_step = _read_committed_verl_step(ckpt_dir)
+    elif require_verl_marker:
+        return []
+    else:
+        complete_steps = [
+            step
+            for step, step_dir in step_pairs
+            if _is_complete_adapter_dir(verl_adapter_dir(step_dir))
+        ]
+        safe_step = complete_steps[-1] if complete_steps else None
+
+    if safe_step is None:
+        return []
+
     step0_dir = run_paths.step0_dir
     processed: list[int] = []
+    safe_dir: Path | None = None
 
-    to_process = step_pairs if is_final else step_pairs[:-1]
-    for step, step_dir in to_process:
+    for step, step_dir in step_pairs:
+        if step > safe_step:
+            continue
+        if step == safe_step:
+            safe_dir = step_dir
+
         adapter_src = verl_adapter_dir(step_dir)
-        if adapter_src.exists():
+        if _is_complete_adapter_dir(adapter_src):
             if lora_stats_path is not None:
                 append_lora_stats_if_missing(lora_stats_path, step0_dir, adapter_src, step)
             if step in milestone_steps:
                 dst = run_paths.step_ckpt_dir(step)
                 if not dst.exists():
-                    shutil.copytree(adapter_src, dst)
-        processed.append(step)
-        if step < max_step:
+                    _atomic_copy_dir(adapter_src, dst)
+
+        if step < safe_step:
+            processed.append(step)
             shutil.rmtree(step_dir, ignore_errors=True)
+        elif is_final:
+            processed.append(step)
 
     latest_dir = run_paths.latest_ckpt_dir
-    if is_final and max_dir.exists():
+    if is_final and safe_dir is not None and safe_dir.exists():
         if latest_dir.is_symlink() or latest_dir.is_file():
             latest_dir.unlink()
         elif latest_dir.exists():
             shutil.rmtree(latest_dir, ignore_errors=True)
-        shutil.move(str(max_dir), str(latest_dir))
-    elif not is_final and max_dir.exists():
-        max_adapter = verl_adapter_dir(max_dir)
-        if AdapterPaths(root=max_adapter).is_complete():
-            if lora_stats_path is not None:
-                append_lora_stats_if_missing(lora_stats_path, step0_dir, max_adapter, max_step)
-            max_dst = run_paths.step_ckpt_dir(max_step)
-            if max_step in milestone_steps and not max_dst.exists():
-                shutil.copytree(max_adapter, max_dst)
+        shutil.move(str(safe_dir), str(latest_dir))
 
     return processed
 
@@ -547,8 +658,18 @@ def compare_lora_checkpoints(ckpt_a: Path, ckpt_b: Path) -> list[LoraDiffRow]:
 
 
 def _parse_layer_range(spec: str) -> tuple[int, int]:
-    lo_s, hi_s = spec.split(_LAYER_RANGE_SEP, 1)[1].split("-", 1)
-    return int(lo_s), int(hi_s)
+    try:
+        lo_s, hi_s = spec.split(_LAYER_RANGE_SEP, 1)[1].split("-", 1)
+        lo, hi = int(lo_s), int(hi_s)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid layer range in lora_mask '{spec}'. Expected 'drop_layers:L1-L2' or 'keep_layers:L1-L2'."
+        ) from exc
+    if lo < 0 or lo > hi:
+        raise ValueError(
+            f"Invalid layer range {lo}-{hi} in lora_mask '{spec}': expected 0 <= L1 <= L2."
+        )
+    return lo, hi
 
 
 def create_masked_lora_adapter(
@@ -558,23 +679,26 @@ def create_masked_lora_adapter(
 ) -> LoraMaskSummary:
     """Write a surgical knockout copy of a PEFT adapter with selected `lora_B` matrices zeroed."""
     spec = mask_spec.strip().lower()
+    is_keep_layers = spec.startswith(LoraMaskKind.KEEP_LAYERS + _LAYER_RANGE_SEP)
+    layer_range: tuple[int, int] | None = None
+    if spec.startswith(LoraMaskKind.DROP_LAYERS + _LAYER_RANGE_SEP) or is_keep_layers:
+        layer_range = _parse_layer_range(spec)
+    elif spec not in (LoraMaskKind.DROP_ATTN, LoraMaskKind.DROP_MLP):
+        raise ValueError(
+            f"Unsupported lora_mask '{mask_spec}'. Expected '{LoraMaskKind.DROP_ATTN}', "
+            f"'{LoraMaskKind.DROP_MLP}', '{LoraMaskKind.DROP_LAYERS}:L1-L2', "
+            f"or '{LoraMaskKind.KEEP_LAYERS}:L1-L2'."
+        )
 
     def _should_zero(layer: int, module: str) -> bool:
         if spec == LoraMaskKind.DROP_ATTN:
             return module in ATTN_LORA_MODULES
         if spec == LoraMaskKind.DROP_MLP:
             return module in MLP_LORA_MODULES
-        if spec.startswith(LoraMaskKind.DROP_LAYERS + _LAYER_RANGE_SEP):
-            lo, hi = _parse_layer_range(spec)
-            return lo <= layer <= hi
-        if spec.startswith(LoraMaskKind.KEEP_LAYERS + _LAYER_RANGE_SEP):
-            lo, hi = _parse_layer_range(spec)
-            return not (lo <= layer <= hi)
-        raise ValueError(
-            f"Unsupported lora_mask '{mask_spec}'. Expected '{LoraMaskKind.DROP_ATTN}', "
-            f"'{LoraMaskKind.DROP_MLP}', '{LoraMaskKind.DROP_LAYERS}:L1-L2', "
-            f"or '{LoraMaskKind.KEEP_LAYERS}:L1-L2'."
-        )
+        assert layer_range is not None
+        lo, hi = layer_range
+        in_range = lo <= layer <= hi
+        return (not in_range) if is_keep_layers else in_range
 
     src, dst = AdapterPaths(root=src_adapter_dir), AdapterPaths(root=dst_adapter_dir)
     tensors = load_safetensors_as_fp32(src.weights_file)
@@ -593,6 +717,17 @@ def create_masked_lora_adapter(
                 kept += 1
         else:
             out_tensors[key] = arr
+
+    if zeroed == 0:
+        raise ValueError(
+            f"lora_mask '{mask_spec}' zeroed 0 modules (kept={kept}); "
+            "refusing to write an unmasked adapter as a knockout."
+        )
+    if is_keep_layers and kept == 0:
+        raise ValueError(
+            f"lora_mask '{mask_spec}' kept 0 modules (zeroed={zeroed}); "
+            "layer range did not match any adapter layers."
+        )
 
     dst.root.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src.config_file, dst.config_file)

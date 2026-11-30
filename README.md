@@ -23,7 +23,7 @@ uv run rlvr env
 make test
 make lint       # ruff check + ruff format --check + ty check
 uv run rlvr train --exp killswitch_kk --dry-run
-uv run rlvr watch --instance-id <id> --expected-runs 8 --auto-stop-on-done
+uv run rlvr watch --instance-id <id> --phase matrix --auto-stop-on-done
 
 # 2. On Vast.ai 1x/2x H100-80GB (official verl + vLLM container)
 cp .env.example .env            # Fill credentials & CACHE_ROOT; inspect via `uv run rlvr env`

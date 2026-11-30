@@ -38,11 +38,13 @@ from rlvr_analysis.constants import (
     ChatRole,
     PromptTemplate,
     ReplayMode,
+    StopReason,
 )
 from rlvr_analysis.data.templates import render_chatml_prompt
 from rlvr_analysis.io_utils import iter_jsonl, list_rollout_files, rollout_file_step, write_jsonl
 from rlvr_analysis.schemas import (
     ReplayRecord,
+    RolloutKey,
     SftStepMetrics,
     rollout_completion,
     rollout_prompt,
@@ -59,6 +61,9 @@ _STRIPPED_CHATML_RE = re.compile(
 )
 _GPU_DEVICE = "cuda"
 _CPU_DEVICE = "cpu"
+# Re-tokenizing decoded text (`skip_special_tokens=True`) can lose 1-4 tokens from BPE re-merging
+# or stripped special tokens; treat completions within this margin of max_response_tokens as cut off.
+_TRUNCATION_TOKEN_MARGIN = 4
 
 
 def strip_chatml_special_tokens(text: str) -> str:
@@ -96,26 +101,33 @@ def restore_prompt_special_tokens(
     return raw_prompt
 
 
-def _clean_completion_trailing_eos(text: str) -> str:
+def _split_completion_trailing_eos(text: str) -> tuple[str, str | None]:
+    """Strip trailing EOS/turn-end tokens and return `(clean_text, innermost_stop_token)`."""
     out = text
+    stripped_tokens: list[str] = []
     changed = True
     while changed:
         changed = False
         for suffix in (IM_END_TOKEN, ENDOFTEXT_TOKEN):
             if out.endswith(suffix):
                 out = out[: -len(suffix)]
+                stripped_tokens.append(suffix)
                 changed = True
-    return out
+    # The last token popped is the innermost one immediately following the completion text.
+    return out, (stripped_tokens[-1] if stripped_tokens else None)
+
+
+def _clean_completion_trailing_eos(text: str) -> str:
+    return _split_completion_trailing_eos(text)[0]
 
 
 def _resolve_completion_eos_id(tokenizer: Any, template: PromptTemplate | str) -> int:
-    """Return the model tokenizer's native EOS token ID for SFT completion targets.
+    """Return the model tokenizer's default EOS token ID when a rollout dump omits stop tokens.
 
-    Always uses `tokenizer.eos_token_id` (not `<|im_end|>` on Base models): in `Qwen3-*-Base`,
-    the `<|im_end|>` row of `lm_head` was never trained and is collapsed onto ~1.5% of the
-    vocabulary, so with `lm_head` frozen the model cannot learn to emit it, whereas RL rollouts
-    terminate on `<|endoftext|>`. Chat/Instruct tokenizers already set `eos_token_id` to
-    `<|im_end|>`, so this handles both Base and Chat models cleanly.
+    Always uses `tokenizer.eos_token_id` as the fallback (not `<|im_end|>` on Base models): in
+    `Qwen3-*-Base`, `eos_token_id` is `<|endoftext|>`, whereas Chat/Instruct tokenizers already
+    set `eos_token_id` to `<|im_end|>`. If a dumped rollout explicitly ended with `<|im_end|>`,
+    `_resolve_record_eos_id` preserves that stop token instead of relabeling it.
     """
     PromptTemplate(template)
     if tokenizer.eos_token_id is None:
@@ -123,14 +135,52 @@ def _resolve_completion_eos_id(tokenizer: Any, template: PromptTemplate | str) -
     return int(tokenizer.eos_token_id)
 
 
+def _resolve_record_eos_id(rec: ReplayRecord, tokenizer: Any, default_eos_id: int) -> int:
+    """Preserve an explicit trailing stop token (`<|im_end|>` vs `<|endoftext|>`).
+
+    Note: default `verl` `rollout_data_dir` dumps decode with `skip_special_tokens=True` and omit
+    stop tokens, in which case `rec.trailing_eos` is `None` and this falls back to `default_eos_id`
+    (`tokenizer.eos_token_id`). When dumps retain special tokens, the actual stop token is kept.
+    """
+    if rec.trailing_eos is not None and hasattr(tokenizer, "convert_tokens_to_ids"):
+        tid = tokenizer.convert_tokens_to_ids(rec.trailing_eos)
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+            return tid
+    return default_eos_id
+
+
+def is_truncated_rollout(
+    rec: ReplayRecord,
+    completion_len: int,
+    max_response_tokens: int | None = None,
+    *,
+    margin: int = _TRUNCATION_TOKEN_MARGIN,
+) -> bool:
+    """True when an RL rollout hit the length cap without emitting a stop token."""
+    if rec.stop_reason is not None:
+        return rec.stop_reason.strip().lower() == StopReason.LENGTH.value
+    if rec.trailing_eos is not None:
+        return False
+    if max_response_tokens is None or max_response_tokens <= 0:
+        return False
+    effective_len = max(completion_len, rec.completion_len or 0)
+    effective_margin = max(0, margin) if max_response_tokens >= 64 else 0
+    return effective_len >= max(1, max_response_tokens - effective_margin)
+
+
 def build_sft_token_example(
     prompt_ids: list[int],
     completion_ids: list[int],
-    eos_id: int,
+    eos_id: int | None,
     max_len: int,
+    *,
+    append_eos: bool = True,
 ) -> tuple[list[int], list[int]]:
-    """Build `(input_ids, labels)` for MLE replay: loss on completion + EOS only, prompt masked."""
-    target_ids = [*completion_ids, eos_id]
+    """Build `(input_ids, labels)` for MLE replay: loss on completion (+ optional EOS), prompt masked."""
+    target_ids = (
+        [*completion_ids, eos_id] if (append_eos and eos_id is not None) else list(completion_ids)
+    )
     input_ids = (prompt_ids + target_ids)[:max_len]
     labels = ([SFT_IGNORE_LABEL_ID] * len(prompt_ids) + target_ids)[:max_len]
     return input_ids, labels
@@ -187,13 +237,21 @@ def load_rollout_steps(
             prompt = rollout_prompt(rec)
             completion = rollout_completion(rec)
             if prompt and completion:
+                clean_completion, trailing_eos = _split_completion_trailing_eos(completion)
+                raw_stop = rec.get(RolloutKey.STOP_REASON) or rec.get(RolloutKey.FINISH_REASON)
+                stop_reason = str(raw_stop).strip() if raw_stop is not None else None
+                raw_len = rec.get(RolloutKey.COMPLETION_LEN)
+                logged_len = int(raw_len) if raw_len is not None else None
                 batch_records.append(
                     ReplayRecord(
                         prompt=restore_prompt_special_tokens(
                             prompt, template=tpl, lookup=prompt_lookup
                         ),
-                        completion=_clean_completion_trailing_eos(completion),
+                        completion=clean_completion,
                         score=score,
+                        stop_reason=stop_reason or None,
+                        trailing_eos=trailing_eos,
+                        completion_len=logged_len,
                     )
                 )
         if batch_records:
@@ -262,6 +320,9 @@ def main(cfg: DictConfig) -> None:
 
     paths = ws.run(str(cfg.exp_name))
     paths.root.mkdir(parents=True, exist_ok=True)
+    # SFT replay always trains from scratch; clear stale markers/stats on re-runs into the same dir.
+    paths.lora_stats_file.unlink(missing_ok=True)
+    paths.done_file.unlink(missing_ok=True)
     paths.config_resolved_file.write_text(
         OmegaConf.to_yaml(cfg, resolve=True), encoding=TEXT_ENCODING
     )
@@ -315,6 +376,7 @@ def main(cfg: DictConfig) -> None:
 
     micro_bs = int(cfg.algo.micro_batch_size)
     max_len = int(cfg.algo.max_seq_len)
+    max_resp_tokens = int(cfg.model.max_response_tokens)
     grad_clip = float(cfg.algo.grad_clip)
     milestones = {int(s) for s in cfg.task.get("milestone_steps", [])}
     metrics_rows: list[SftStepMetrics] = []
@@ -322,13 +384,21 @@ def main(cfg: DictConfig) -> None:
     def _microbatch_loss(chunk: list[ReplayRecord]) -> Any:
         input_ids_list, labels_list = [], []
         for rec in chunk:
+            clean_comp, inline_eos = _split_completion_trailing_eos(rec.completion)
+            eff_rec = (
+                rec
+                if rec.trailing_eos is not None or inline_eos is None
+                else rec.model_copy(update={"completion": clean_comp, "trailing_eos": inline_eos})
+            )
+            comp_ids = tokenizer.encode(clean_comp, add_special_tokens=False)
+            truncated = is_truncated_rollout(eff_rec, len(comp_ids), max_resp_tokens)
+            eos_id = _resolve_record_eos_id(eff_rec, tokenizer, default_eos_id=completion_eos_id)
             full, labels = build_sft_token_example(
-                prompt_ids=tokenizer.encode(rec.prompt, add_special_tokens=False),
-                completion_ids=tokenizer.encode(
-                    _clean_completion_trailing_eos(rec.completion), add_special_tokens=False
-                ),
-                eos_id=completion_eos_id,
+                prompt_ids=tokenizer.encode(eff_rec.prompt, add_special_tokens=False),
+                completion_ids=comp_ids,
+                eos_id=eos_id,
                 max_len=max_len,
+                append_eos=not truncated,
             )
             input_ids_list.append(torch.tensor(full, dtype=torch.long))
             labels_list.append(torch.tensor(labels, dtype=torch.long))
@@ -413,9 +483,9 @@ def main(cfg: DictConfig) -> None:
 
     write_jsonl(paths.metrics_file, metrics_rows)
 
-    paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
     if wandb_run is not None:
         wandb_run.finish()
+    paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
     logger.info("Saved replay adapter -> %s", paths.final_ckpt_dir)
 
 

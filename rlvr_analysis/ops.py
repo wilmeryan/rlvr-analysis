@@ -106,6 +106,7 @@ class RemoteRunSnapshot(_OpsModel):
     log_age_sec: float | None = None
     done_runs: int = 0
     total_runs: int = 0
+    done_run_names: tuple[str, ...] = ()
 
 
 class WatchAlert(_OpsModel):
@@ -190,7 +191,7 @@ _REMOTE_PROBE_TEMPLATE = Template(
 import glob, json, os, re, shutil, subprocess, time
 root = os.path.expanduser(os.environ.get($watch_dir_env, "."))
 runs_dir = os.path.join(root, $runs_dirname)
-out = {"done_runs": 0, "total_runs": 0}
+out = {"done_runs": 0, "total_runs": 0, "done_run_names": []}
 try:
     out["disk_free_gb"] = round(shutil.disk_usage(root if os.path.exists(root) else "/").free / (1024**3), 1)
 except Exception:
@@ -212,26 +213,33 @@ if os.path.isdir(runs_dir):
     for entry in sorted(os.listdir(runs_dir)):
         rdir = os.path.join(runs_dir, entry)
         tlog = os.path.join(rdir, $train_log_filename)
+        cfg_file = os.path.join(rdir, "config_resolved.yaml")
         done = os.path.exists(os.path.join(rdir, $done_filename))
-        if os.path.isdir(rdir) and (os.path.exists(tlog) or done):
+        if os.path.isdir(rdir) and (os.path.exists(tlog) or os.path.exists(cfg_file) or done):
             out["total_runs"] += 1
             if done:
                 out["done_runs"] += 1
+                out["done_run_names"].append(entry)
             elif os.path.exists(tlog):
                 mtime = os.path.getmtime(tlog)
                 if newest is None or mtime > newest[0]:
                     newest = (mtime, entry, tlog)
+            elif os.path.exists(cfg_file):
+                mtime = os.path.getmtime(cfg_file)
+                if newest is None or mtime > newest[0]:
+                    newest = (mtime, entry, None)
     if newest is not None:
         mtime, entry, tlog = newest
         out["active_run"] = entry
         out["log_age_sec"] = round(max(0.0, time.time() - mtime), 1)
-        size = os.path.getsize(tlog)
-        with open(tlog, "rb") as fh:
-            fh.seek(max(0, size - 16384))
-            tail_txt = fh.read().decode("utf-8", errors="replace")
-        steps = re.findall($log_step_pattern, tail_txt, flags=re.I)
-        if steps:
-            out["latest_step"] = int(steps[-1])
+        if tlog is not None:
+            size = os.path.getsize(tlog)
+            with open(tlog, "rb") as fh:
+                fh.seek(max(0, size - 16384))
+                tail_txt = fh.read().decode("utf-8", errors="replace")
+            steps = re.findall($log_step_pattern, tail_txt, flags=re.I)
+            if steps:
+                out["latest_step"] = int(steps[-1])
 import sys
 sys.stdout.write(json.dumps(out) + "\\n")
 """
@@ -301,6 +309,7 @@ def evaluate_watch_health(
     idle_checks_threshold: int = 2,
     min_disk_gb: float = 20.0,
     expected_runs: int = 0,
+    target_runs: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> list[WatchAlert]:
     """Evaluate Vast API + SSH telemetry and return any actionable health/cost alerts."""
     alerts: list[WatchAlert] = []
@@ -318,10 +327,17 @@ def evaluate_watch_health(
         if not ssh_snap.ok:
             _alert(WatchAlertKind.SSH_UNREACHABLE, f"SSH probe failed: {ssh_snap.error}")
         else:
+            targets = sorted(set(target_runs)) if target_runs else []
+            done_set = set(ssh_snap.done_run_names)
+            targets_all_done = bool(targets) and all(r in done_set for r in targets)
+            active_run_is_fresh = ssh_snap.active_run is not None and (
+                ssh_snap.log_age_sec is None or ssh_snap.log_age_sec <= stall_minutes * 60.0
+            )
             if (
                 ssh_snap.active_run is not None
                 and ssh_snap.log_age_sec is not None
                 and ssh_snap.log_age_sec > stall_minutes * 60.0
+                and not (targets_all_done and ssh_snap.active_run not in done_set)
             ):
                 _alert(
                     WatchAlertKind.JOB_STALLED,
@@ -333,7 +349,24 @@ def evaluate_watch_health(
                     WatchAlertKind.LOW_DISK,
                     f"Low remote disk space: {ssh_snap.disk_free_gb:.1f} GB free (< {min_disk_gb:.0f} GB).",
                 )
-            if expected_runs > 0 and ssh_snap.done_runs >= expected_runs:
+            has_unfinished_run = (
+                ssh_snap.active_run is not None or ssh_snap.done_runs < ssh_snap.total_runs
+            )
+            gpu_busy = ssh_snap.gpu_util is not None and ssh_snap.gpu_util >= IDLE_GPU_UTIL_PCT
+            if targets:
+                # Ignore stale/abandoned non-target run dirs once all explicit target_runs are DONE,
+                # GPU is idle, and no other run is freshly active.
+                if targets_all_done and not active_run_is_fresh and not gpu_busy:
+                    _alert(
+                        WatchAlertKind.ALL_DONE,
+                        f"All {len(targets)}/{len(targets)} target run(s) have completed ({DONE_FILENAME}).",
+                    )
+            elif (
+                expected_runs > 0
+                and not has_unfinished_run
+                and not gpu_busy
+                and ssh_snap.done_runs >= expected_runs
+            ):
                 _alert(
                     WatchAlertKind.ALL_DONE,
                     f"All {ssh_snap.done_runs}/{expected_runs} target run(s) have completed ({DONE_FILENAME}).",
@@ -379,6 +412,7 @@ def watch_vast_instance(
     interval_sec: int = 60,
     stall_minutes: float = 20.0,
     expected_runs: int = 0,
+    target_runs: list[str] | tuple[str, ...] | None = None,
     auto_stop_on_done: bool = False,
     once: bool = False,
     settings: EnvSettings | None = None,
@@ -452,6 +486,7 @@ def watch_vast_instance(
             stall_minutes=stall_minutes,
             consecutive_idle_checks=consecutive_idle,
             expected_runs=expected_runs,
+            target_runs=target_runs,
         )
         for alert in alerts:
             logger.warning("[ALERT:%s] %s", alert.kind, alert.message)

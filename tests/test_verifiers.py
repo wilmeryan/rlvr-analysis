@@ -65,6 +65,33 @@ def test_kk_wrong_or_incomplete_answers_score_zero(completion: str, parse_ok: bo
     assert result.parse_ok is parse_ok
 
 
+def test_kk_incomplete_answer_tag_never_falls_back_to_think() -> None:
+    """When `<answer>` is present, `<think>` hypotheses must never supply missing or overridden roles."""
+    negated_in_answer = (
+        "<think>Suppose Alice is a knight and Bob is a knave.</think>"
+        "<answer>Alice is a knight. Bob is not a knave</answer>"
+    )
+    res1 = verify_kk(negated_in_answer, KK_GT)
+    assert res1.score == 0.0
+    assert res1.parse_ok is False
+
+    contradicted_partial = (
+        "<think>Alice is a knight. Bob is a knave.</think><answer>Alice is a knave.</answer>"
+    )
+    res2 = verify_kk(contradicted_partial, KK_GT)
+    assert res2.score == 0.0
+    assert res2.parse_ok is False
+
+    # A complete <answer> still wins over earlier wrong hypotheses in <think>
+    complete = (
+        "<think>Suppose Alice is a knave and Bob is a knight.</think>"
+        "<answer>Alice is a knight. Bob is a knave.</answer>"
+    )
+    res3 = verify_kk(complete, KK_GT)
+    assert res3.score == 1.0
+    assert res3.parse_ok is True
+
+
 def test_kk_final_stated_assignment_wins_over_earlier_hypotheses() -> None:
     reasoning = "Suppose Alice is a knave and Bob is a knight. Contradiction. "
     assert (
@@ -142,6 +169,14 @@ def test_math_wrong_or_unparseable_answers_score_zero(
     result = verify_math(completion, gold)
     assert result.score == 0.0
     assert result.parse_ok is parse_ok
+
+
+def test_math_unboxed_answer_tag_never_falls_back_to_think() -> None:
+    """When `<answer>` is present without `\\boxed{}`, never grade a rejected box inside `<think>`."""
+    rejected = r"<think>Wait, is it \boxed{7}? No, redo: 8.</think><answer>8</answer>"
+    res = verify_math(rejected, "7")
+    assert res.score == 0.0
+    assert res.parse_ok is False
 
 
 def test_math_text_after_end_of_turn_is_ignored() -> None:

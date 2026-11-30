@@ -112,11 +112,11 @@ def _load_eval_questions(task: TaskName, ws: WorkspacePaths) -> list[EvalQuestio
             rows.extend(held_out[:KK_AUDIT_HELD_OUT_COUNT])
         return [EvalQuestion.from_dataset_row(row) for row in rows]
 
-    from rlvr_analysis.data.build_kk import build_kk_split, format_hf_kk_rows, sample_hf_kk_by_n
+    from datasets import load_dataset
+
+    from rlvr_analysis.data.build_kk import format_hf_kk_rows, sample_hf_kk_by_n
 
     try:
-        from datasets import load_dataset
-
         test_ds = load_dataset(HF_KK_REPO, HF_TEST_SPLIT)
         recs = sample_hf_kk_by_n(test_ds, counts_by_n=KK_AUDIT_COUNTS_BY_N, seed=KK_AUDIT_SEED)
         df = format_hf_kk_rows(
@@ -125,14 +125,12 @@ def _load_eval_questions(task: TaskName, ws: WorkspacePaths) -> list[EvalQuestio
             use_one_shot_n2=False,
             split=DataSplit.AUDIT,
         )
-    except Exception:
-        df, _ = build_kk_split(
-            counts_by_n=KK_AUDIT_COUNTS_BY_N,
-            seed=KK_AUDIT_SEED,
-            template=PromptTemplate.NO_TEMPLATE,
-            use_one_shot_n2=False,
-            split=DataSplit.AUDIT,
-        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load official K&K dataset '{HF_KK_REPO}' for step0_audit "
+            f"(refusing to silently fall back to synthetic puzzles). "
+            f"Run `make data` first or verify HF Hub connectivity/token."
+        ) from exc
     return [EvalQuestion.from_dataset_row(row) for row in dataset_rows_from_frame(df)]
 
 

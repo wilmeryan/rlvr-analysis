@@ -140,6 +140,8 @@ class LogScalar(StrEnumBase):
     """Canonical per-step scalars parsed out of `verl` console output into `metrics.jsonl`."""
 
     KL_SAMPLER_LEARNER = "kl_sampler_learner"
+    PPO_KL = "ppo_kl"
+    ROLLOUT_PROBS_DIFF_MEAN = "rollout_probs_diff_mean"
     ENTROPY = "entropy"
     GRAD_NORM = "grad_norm"
 
@@ -203,6 +205,7 @@ class EnvVar(StrEnumBase):
     TORCH_HOME = "TORCH_HOME"
     VLLM_CACHE_ROOT = "VLLM_CACHE_ROOT"
     RAY_TMPDIR = "RAY_TMPDIR"
+    VAST_API_KEY = "VAST_API_KEY"
     VAST_INSTANCE_ID = "VAST_INSTANCE_ID"
     VAST_CONTAINER_ID = "CONTAINER_ID"
     CUDA_VISIBLE_DEVICES = "CUDA_VISIBLE_DEVICES"
@@ -236,6 +239,7 @@ RUNS_DIRNAME: Final[str] = "runs"
 ARTIFACTS_DIRNAME: Final[str] = "artifacts"
 PROCESSED_DATA_DIR: Final[Path] = Path("data") / "processed"
 TRAIN_LOG_FILENAME: Final[str] = "train.log"
+TRAINED_FILENAME: Final[str] = "TRAINED"
 DONE_FILENAME: Final[str] = "DONE"
 DONE_MARKER_TEXT: Final[str] = "ok\n"
 ADAPTER_WEIGHTS_FILENAME: Final[str] = "adapter_model.safetensors"
@@ -256,6 +260,7 @@ UNTRACKED_GIT_SHA: Final[str] = "untracked"
 # `verl` checkpoint layout: `<default_local_dir>/global_step_<k>/actor/lora_adapter/`
 VERL_GLOBAL_STEP_PREFIX: Final[str] = "global_step_"
 VERL_ADAPTER_SUBDIR: Final[Path] = Path("actor") / "lora_adapter"
+VERL_LATEST_CKPT_FILENAME: Final[str] = "latest_checkpointed_iteration.txt"
 VERL_TRAINER_MODULE: Final[str] = "verl.trainer.main_ppo"
 VERL_ROLLOUT_ENGINE: Final[str] = "vllm"
 VERL_RESUME_MODE_AUTO: Final[str] = "auto"
@@ -351,10 +356,15 @@ EVAL_LORA_NAME: Final[str] = "eval_adapter"
 HF_SYNC_IGNORE_PATTERNS: Final[tuple[str, ...]] = (
     "**/latest/**",
     f"**/{VERL_GLOBAL_STEP_PREFIX}*/**",
+    "**/rollouts_train/*.jsonl",
     "**/model_views/**",
     "**/optim*",
     "**/fsdp*",
     "*.tmp",
+)
+
+SECRET_ENV_VARS: Final[frozenset[str]] = frozenset(
+    {EnvVar.WANDB_API_KEY.value, EnvVar.HF_TOKEN.value, EnvVar.VAST_API_KEY.value}
 )
 
 # ---------------------------------------------------------------------------

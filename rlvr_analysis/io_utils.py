@@ -73,16 +73,31 @@ def write_jsonl(
             fh.write(json.dumps(to_json_row(row)) + "\n")
 
 
+def _rollout_stem(path: Path) -> str:
+    return path.name.removesuffix(JSONL_GZ_SUFFIX).removesuffix(JSONL_SUFFIX)
+
+
 def rollout_file_step(path: Path) -> int | None:
     """Parse the step number embedded in a rollout dump filename (`12.jsonl`, `step_0012.jsonl.gz`)."""
-    stem = path.name.removesuffix(JSONL_GZ_SUFFIX).removesuffix(JSONL_SUFFIX)
+    stem = _rollout_stem(path)
     digits = "".join(ch for ch in stem if ch.isdigit())
     return int(digits) if digits else None
 
 
 def list_rollout_files(rollout_dir: Path, *, include_gzipped: bool = True) -> list[Path]:
-    """List rollout dumps sorted numerically by step (so `2.jsonl` precedes `10.jsonl`)."""
-    files = list(rollout_dir.glob(f"*{JSONL_SUFFIX}"))
-    if include_gzipped:
-        files.extend(rollout_dir.glob(f"*{JSONL_GZ_SUFFIX}"))
-    return sorted(files, key=lambda p: (rollout_file_step(p) or 0, p.name))
+    """List rollout dumps sorted numerically by step, deduplicating `.jsonl` vs `.jsonl.gz`."""
+    if not rollout_dir.exists():
+        return []
+    if not include_gzipped:
+        return sorted(
+            rollout_dir.glob(f"*{JSONL_SUFFIX}"),
+            key=lambda p: (rollout_file_step(p) or 0, p.name),
+        )
+
+    by_stem: dict[str, Path] = {}
+    for path in rollout_dir.glob(f"*{JSONL_SUFFIX}"):
+        by_stem[_rollout_stem(path)] = path
+    for path in rollout_dir.glob(f"*{JSONL_GZ_SUFFIX}"):
+        # Prefer the finalized `.jsonl.gz` archive if both plain and gzipped copies exist.
+        by_stem[_rollout_stem(path)] = path
+    return sorted(by_stem.values(), key=lambda p: (rollout_file_step(p) or 0, p.name))

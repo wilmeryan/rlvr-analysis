@@ -695,7 +695,7 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
     dense_cos = float(np.sum(dw_20 * dw_1) / (np.linalg.norm(dw_20) * np.linalg.norm(dw_1)))
     assert abs(diff_rows[0].cos_delta_W - dense_cos) < 1e-4
 
-    # Verify surgical LoRA knockouts (drop_attn & keep_layers)
+    # Verify surgical LoRA knockouts (drop_attn, drop_layers, keep_layers, and invalid empty masks)
     masked_dir = tmp_path / "masked_drop_attn"
     info = create_masked_lora_adapter(ckpt_dir / "step_20", masked_dir, "drop_attn")
     assert info.to_row() == {"kept_modules": 1, "zeroed_modules": 1}
@@ -703,7 +703,24 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
     assert np.all(masked_t["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"] == 0.0)
     assert np.any(masked_t["base_model.model.model.layers.2.mlp.down_proj.lora_B.weight"] != 0.0)
 
-    # Verify rollout metrics.jsonl builder + train.log merging
+    keep_l2 = create_masked_lora_adapter(
+        ckpt_dir / "step_20", tmp_path / "masked_keep_l2", "keep_layers:2-2"
+    )
+    assert keep_l2.to_row() == {"kept_modules": 1, "zeroed_modules": 1}
+    drop_l0 = create_masked_lora_adapter(
+        ckpt_dir / "step_20", tmp_path / "masked_drop_l0", "drop_layers:0-0"
+    )
+    assert drop_l0.to_row() == {"kept_modules": 1, "zeroed_modules": 1}
+
+    for bad_mask, err_pat in (
+        ("drop_layers:99-100", "zeroed 0 modules"),
+        ("keep_layers:99-100", "kept 0 modules"),
+        ("drop_layers:5-2", "Invalid layer range"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            create_masked_lora_adapter(ckpt_dir / "step_20", tmp_path / "masked_bad", bad_mask)
+
+    # Verify rollout metrics.jsonl builder + real verl train.log parsing (incl. np.float64 wrappers)
     rtrain = tmp_path / "run" / "rollouts_train"
     rtrain.mkdir(parents=True)
     p_a = "You meet 3 inhabitants: Alice, Bob, and Chloe."
@@ -716,7 +733,11 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
     ]
     (rtrain / "10.jsonl").write_text("\n".join(json.dumps(x) for x in step10_lines) + "\n")
     tlog = tmp_path / "run" / "train.log"
-    tlog.write_text("step:10 - actor/ppo_kl:0.0042 - actor/entropy:0.315 - actor/grad_norm:0.88\n")
+    tlog.write_text(
+        "step:10 - actor/ppo_kl:np.float64(-6.8e-05) - actor/kl_loss:np.float64(0.0) "
+        "- rollout_corr/kl:np.float64(0.0042) - training/rollout_probs_diff_mean:np.float32(0.0015) "
+        "- actor/entropy:np.float64(0.315) - actor/grad_norm:0.88\n"
+    )
     mpath = tmp_path / "run" / "metrics.jsonl"
     assert build_rollout_metrics_jsonl(rtrain, mpath, train_log_path=tlog, group_size=2) == 1
     mrow = json.loads(mpath.read_text().strip())
@@ -726,7 +747,19 @@ def test_safetensors_lora_telemetry_diff_knockout_and_pruning(tmp_path: Path) ->
     assert mrow["zero_var_group_frac"] == 1.0
     assert mrow["reward_by_difficulty"] == {"n=3": 1.0, "n=7_ood": 0.0}
     assert mrow["kl_sampler_learner"] == 0.0042
+    assert mrow["ppo_kl"] == -6.8e-05
+    assert mrow["rollout_probs_diff_mean"] == 0.0015
+    assert mrow["entropy"] == 0.315
     assert mrow["grad_norm"] == 0.88
+
+    # actor/ppo_kl alone must never populate kl_sampler_learner
+    tlog_ppo_only = tmp_path / "run" / "train_ppo_only.log"
+    tlog_ppo_only.write_text("step:10 - actor/ppo_kl:np.float64(0.0001) - actor/kl_loss:0.0\n")
+    mpath2 = tmp_path / "run" / "metrics2.jsonl"
+    build_rollout_metrics_jsonl(rtrain, mpath2, train_log_path=tlog_ppo_only, group_size=2)
+    mrow2 = json.loads(mpath2.read_text().strip())
+    assert mrow2["ppo_kl"] == 0.0001
+    assert "kl_sampler_learner" not in mrow2
 
 
 def test_central_config_enums_paths_and_env_settings(
@@ -939,7 +972,24 @@ def test_vast_watch_alerts_auto_stop_and_eval_wandb_table_sampling(
     assert WatchAlertKind.JOB_STALLED in kinds
     assert WatchAlertKind.LOW_DISK in kinds
     assert WatchAlertKind.IDLE_GPU_BURN in kinds
-    assert WatchAlertKind.ALL_DONE in kinds
+    # Active run is still present, so ALL_DONE must NOT fire!
+    assert WatchAlertKind.ALL_DONE not in kinds
+
+    done_snap = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=0.0,
+        disk_free_gb=50.0,
+        active_run=None,
+        done_runs=2,
+        total_runs=2,
+        done_run_names=("run_a", "run_b"),
+    )
+    done_alerts = ops.evaluate_watch_health(
+        vast_info=ops.VastInstanceInfo(instance_id=424242, status="running", dph_total=2.35),
+        ssh_snap=done_snap,
+        expected_runs=2,
+    )
+    assert {a.kind for a in done_alerts} == {WatchAlertKind.ALL_DONE}
 
     assert ops.maybe_auto_stop_vast_instance(settings=settings) is True
     assert api_calls[-1] == ("PUT", "instances/424242/", {"state": "stopped"})
@@ -1215,3 +1265,470 @@ def test_remote_probe_command_runs_under_a_real_shell(tmp_path: Path) -> None:
     assert info.disk_space_gb == 80.0
     assert info.ssh_port == 22
     assert info.ssh_host is None
+    assert snap.done_run_names == ("run_done",)
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression Tests: Ops Auto-Stop, Partial Pruning, Env/Secrets, Tags, Legacy Parquet
+# ---------------------------------------------------------------------------
+def test_watch_auto_stop_safety_and_target_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import rlvr_analysis.ops as ops
+    from rlvr_analysis.config import EnvSettings
+    from rlvr_analysis.constants import WatchAlertKind
+
+    monkeypatch.setenv("VAST_API_KEY", "vast_test_key")
+    monkeypatch.setenv("VAST_INSTANCE_ID", "777")
+    settings = EnvSettings(_env_file=None)
+
+    running_info = ops.VastInstanceInfo(
+        instance_id=777, status="running", dph_total=2.0, ssh_host="ssh.vast.ai", ssh_port=2222
+    )
+    stopped_ids: list[int] = []
+    monkeypatch.setattr(ops, "fetch_vast_instance", lambda _id, _key: running_info)
+    monkeypatch.setattr(
+        ops,
+        "stop_vast_instance",
+        lambda inst_id, _key: stopped_ids.append(inst_id) or True,
+    )
+    monkeypatch.setattr(ops, "_notify_local_desktop", lambda _t, _m: None)
+
+    # Scenario 1: Earlier phases already produced 8 DONE runs, while matrix run 1 is active
+    mid_matrix = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=95.0,
+        disk_free_gb=80.0,
+        active_run="post1_math_r32_s1",
+        latest_step=12,
+        log_age_sec=5.0,
+        done_runs=8,
+        total_runs=9,
+        done_run_names=tuple(f"lr_{i}" for i in range(8)),
+    )
+    monkeypatch.setattr(ops, "probe_remote_ssh", lambda *_a, **_kw: mid_matrix)
+    rc = ops.watch_vast_instance(
+        expected_runs=8, auto_stop_on_done=True, once=True, settings=settings
+    )
+    assert rc == 0
+    assert stopped_ids == []
+
+    # Scenario 2: GPU still busy even if active_run temporarily cleared -> do NOT stop
+    busy_gpu = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=50.0,
+        disk_free_gb=80.0,
+        active_run=None,
+        done_runs=8,
+        total_runs=8,
+        done_run_names=("post1_math_r32_s1", "post1_kk_r32_s1"),
+    )
+    monkeypatch.setattr(ops, "probe_remote_ssh", lambda *_a, **_kw: busy_gpu)
+    assert (
+        ops.watch_vast_instance(
+            target_runs=["post1_math_r32_s1", "post1_kk_r32_s1"],
+            auto_stop_on_done=True,
+            once=True,
+            settings=settings,
+        )
+        == 0
+    )
+    assert stopped_ids == []
+
+    # Scenario 3: Earlier phases DONE (8 runs), target_runs incomplete -> do NOT stop
+    wrong_runs_done = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=0.0,
+        disk_free_gb=80.0,
+        active_run=None,
+        done_runs=8,
+        total_runs=8,
+        done_run_names=tuple(f"lr_{i}" for i in range(8)),
+    )
+    assert not any(
+        a.kind is WatchAlertKind.ALL_DONE
+        for a in ops.evaluate_watch_health(
+            vast_info=running_info,
+            ssh_snap=wrong_runs_done,
+            target_runs=["post1_math_r32_s1", "post1_kk_r32_s1"],
+        )
+    )
+
+    # Scenario 4: All target_runs DONE, no active run, GPU idle -> auto-stop fires!
+    all_targets_done = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=0.0,
+        disk_free_gb=80.0,
+        active_run=None,
+        done_runs=10,
+        total_runs=10,
+        done_run_names=(*(f"lr_{i}" for i in range(8)), "post1_math_r32_s1", "post1_kk_r32_s1"),
+    )
+    monkeypatch.setattr(ops, "probe_remote_ssh", lambda *_a, **_kw: all_targets_done)
+    assert (
+        ops.watch_vast_instance(
+            target_runs=["post1_math_r32_s1", "post1_kk_r32_s1"],
+            auto_stop_on_done=True,
+            once=True,
+            settings=settings,
+        )
+        == 0
+    )
+    assert stopped_ids == [777]
+
+    # Scenario 5: All target_runs DONE + GPU idle + an old crashed non-target dir -> still auto-stops!
+    stopped_ids.clear()
+    with_crashed_old = ops.RemoteRunSnapshot(
+        ok=True,
+        gpu_util=0.0,
+        disk_free_gb=80.0,
+        active_run="debug_crashed_s1",
+        latest_step=3,
+        log_age_sec=7200.0,
+        done_runs=2,
+        total_runs=3,
+        done_run_names=("post1_math_r32_s1", "post1_kk_r32_s1"),
+    )
+    alerts_crashed = ops.evaluate_watch_health(
+        vast_info=running_info,
+        ssh_snap=with_crashed_old,
+        stall_minutes=20.0,
+        target_runs=["post1_math_r32_s1", "post1_kk_r32_s1"],
+    )
+    assert {a.kind for a in alerts_crashed} == {WatchAlertKind.ALL_DONE}
+    monkeypatch.setattr(ops, "probe_remote_ssh", lambda *_a, **_kw: with_crashed_old)
+    assert (
+        ops.watch_vast_instance(
+            target_runs=["post1_math_r32_s1", "post1_kk_r32_s1"],
+            auto_stop_on_done=True,
+            once=True,
+            settings=settings,
+        )
+        == 0
+    )
+    assert stopped_ids == [777]
+
+    # Scenario 6: A freshly active non-target run still blocks auto-stop even if target_runs are DONE
+    with_fresh_other = with_crashed_old.model_copy(update={"log_age_sec": 10.0})
+    assert not any(
+        a.kind is WatchAlertKind.ALL_DONE
+        for a in ops.evaluate_watch_health(
+            vast_info=running_info,
+            ssh_snap=with_fresh_other,
+            stall_minutes=20.0,
+            target_runs=["post1_math_r32_s1", "post1_kk_r32_s1"],
+        )
+    )
+
+
+def test_done_marker_waits_for_final_hf_push_and_blocks_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rlvr_analysis.train.launch_verl as lv
+
+    init_dir = tmp_path / "init_adapter"
+    init_dir.mkdir()
+    (init_dir / "adapter_config.json").write_text('{"r": 4, "lora_alpha": 32}')
+    (init_dir / "adapter_model.safetensors").write_bytes(b"weights")
+
+    with initialize_config_dir(version_base=None, config_dir=CONFIG_DIR):
+        cfg = compose(
+            config_name="config",
+            overrides=[
+                "+exp=killswitch_kk",
+                f"runs_root={tmp_path / 'runs'}",
+                f"artifacts_root={tmp_path / 'artifacts'}",
+                f"lora.init_adapter_dir={init_dir}",
+                "logging.use_wandb=false",
+            ],
+        )
+
+    monkeypatch.setattr(lv, "prepare_verl_model_dir", lambda **_kw: tmp_path / "view")
+    monkeypatch.setattr(lv, "_HF_PUSH_BASE_BACKOFF_SEC", 0.0)
+    monkeypatch.setattr(lv.time, "sleep", lambda _s: None)
+    train_calls: list[int] = []
+    monkeypatch.setattr(lv, "run_verl_with_resilience", lambda **_kw: train_calls.append(1) or 0)
+
+    # 1. Transient push failure recovers automatically via push_hf_with_retries
+    flaky_calls = 0
+
+    def _flaky() -> None:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls < 3:
+            raise RuntimeError("HF 503")
+
+    lv.push_hf_with_retries(_flaky, max_attempts=3, base_backoff_sec=0.0)
+    assert flaky_calls == 3
+
+    # 2. If all final HF push attempts fail, TRAINED is written, DONE is absent, and main raises
+    def _fail_sync(*_a: object, **_kw: object) -> bool:
+        raise RuntimeError("HF 503")
+
+    monkeypatch.setattr(lv, "sync_hf_artifacts", _fail_sync)
+    with pytest.raises(RuntimeError, match="HF 503"):
+        lv.main.__wrapped__(cfg)
+    run_root = tmp_path / "runs" / cfg.exp_name
+    trained_file = run_root / "TRAINED"
+    done_file = run_root / "DONE"
+    assert trained_file.exists()
+    assert not done_file.exists()
+    assert len(train_calls) == 1
+
+    # 3. Re-running after TRAINED exists must NEVER retrain verl; only retry sync -> write DONE
+    done_seen_during_push: list[bool] = []
+
+    def _ok_sync(*_a: object, **_kw: object) -> bool:
+        done_seen_during_push.append(done_file.exists())
+        return True
+
+    monkeypatch.setattr(lv, "sync_hf_artifacts", _ok_sync)
+    lv.main.__wrapped__(cfg)
+    assert len(train_calls) == 1  # verl was NOT relaunched!
+    assert done_seen_during_push == [False]
+    assert done_file.exists()
+
+    # 4. rlvr sweep also skips retraining when TRAINED exists without DONE (re-pushes only)
+    import rlvr_analysis.cli as cli
+
+    done_file.unlink()
+    sweep_file = tmp_path / "sweep.yaml"
+    sweep_file.write_text(
+        f"killswitch:\n  - exp: killswitch_kk\n    seed: 1\n    overrides: ['exp_name={cfg.exp_name}']\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sweep_train_calls: list[str] = []
+    sweep_push_calls: list[Path | None] = []
+    monkeypatch.setattr(cli, "train", lambda **_kw: sweep_train_calls.append("called"))
+    monkeypatch.setattr(
+        cli,
+        "sync_hf_artifacts",
+        lambda *_a, **kw: sweep_push_calls.append(kw.get("subpath")) or True,
+    )
+    cli.sweep(file=sweep_file, phase="killswitch", auto_stop=False)
+    assert sweep_train_calls == []
+    assert any(p == Path("runs") / cfg.exp_name for p in sweep_push_calls)
+    assert done_file.exists()
+
+
+def test_checkpoint_pruning_preserves_older_checkpoint_while_newest_is_partial(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    from rlvr_analysis.train.telemetry import archive_and_prune_checkpoints, save_safetensors_numpy
+
+    def _write_adapter(path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "adapter_config.json").write_text('{"r": 2, "lora_alpha": 32}')
+        save_safetensors_numpy(
+            {
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": np.ones(
+                    (2, 4), dtype=np.float32
+                ),
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": np.ones(
+                    (4, 2), dtype=np.float32
+                ),
+            },
+            path / "adapter_model.safetensors",
+            dtype="BF16",
+        )
+
+    # Case A: verl's latest_checkpointed_iteration.txt still points to 10 while step 20 is saving
+    ckpt_a = tmp_path / "run_a" / "checkpoints"
+    _write_adapter(ckpt_a / "step_0")
+    _write_adapter(ckpt_a / "global_step_10" / "actor" / "lora_adapter")
+    (ckpt_a / "global_step_10" / "actor" / "optim.pt").write_bytes(b"ok")
+    (ckpt_a / "latest_checkpointed_iteration.txt").write_text("10\n")
+    # global_step_20 already wrote its adapter, but FSDP shards haven't committed yet
+    _write_adapter(ckpt_a / "global_step_20" / "actor" / "lora_adapter")
+
+    archive_and_prune_checkpoints(ckpt_a, milestone_steps={10, 20}, is_final=False)
+    assert (ckpt_a / "global_step_10" / "actor" / "optim.pt").exists()
+    assert not (ckpt_a / "step_20").exists()
+
+    # Once verl atomically commits 20, global_step_10 is safely archived & pruned
+    (ckpt_a / "latest_checkpointed_iteration.txt").write_text("20\n")
+    archive_and_prune_checkpoints(ckpt_a, milestone_steps={10, 20}, is_final=False)
+    assert not (ckpt_a / "global_step_10").exists()
+    assert (ckpt_a / "step_10" / "adapter_model.safetensors").exists()
+    assert (ckpt_a / "step_20" / "adapter_model.safetensors").exists()
+    assert (ckpt_a / "global_step_20").exists()
+
+    # Case B: No marker file, newest global_step_20 has a half-written (truncated) safetensors file
+    ckpt_b = tmp_path / "run_b" / "checkpoints"
+    _write_adapter(ckpt_b / "step_0")
+    _write_adapter(ckpt_b / "global_step_10" / "actor" / "lora_adapter")
+    (ckpt_b / "global_step_10" / "actor" / "optim.pt").write_bytes(b"ok")
+    _write_adapter(ckpt_b / "global_step_20" / "actor" / "lora_adapter")
+    trunc_sf = ckpt_b / "global_step_20" / "actor" / "lora_adapter" / "adapter_model.safetensors"
+    trunc_sf.write_bytes(trunc_sf.read_bytes()[:-4])  # non-empty, but body truncated mid-write
+    (ckpt_b / "global_step_20" / "actor" / "optim.pt").write_bytes(b"partial")
+
+    # Live verl polling (`require_verl_marker=True`) does nothing at all before the first marker
+    assert (
+        archive_and_prune_checkpoints(
+            ckpt_b, milestone_steps={10, 20}, is_final=False, require_verl_marker=True
+        )
+        == []
+    )
+    assert not (ckpt_b / "step_10").exists()
+
+    # Even without require_verl_marker, byte-length validation rejects the truncated step 20
+    archive_and_prune_checkpoints(ckpt_b, milestone_steps={10, 20}, is_final=False)
+    assert (ckpt_b / "global_step_10" / "actor" / "optim.pt").exists()
+    assert not (ckpt_b / "step_20").exists()
+
+    # Finalize moves the complete step 10 (never the partial step 20) into latest/
+    archive_and_prune_checkpoints(ckpt_b, milestone_steps={10, 20}, is_final=True)
+    assert (ckpt_b / "latest" / "actor" / "optim.pt").read_bytes() == b"ok"
+
+
+def test_dry_run_masks_wandb_api_key_in_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    from rlvr_analysis.train.launch_verl import format_dry_run_command
+
+    secret = "wandb_live_super_secret_987654321"
+    rendered = format_dry_run_command(
+        ["python", "-m", "verl.trainer.main_ppo"],
+        {"WANDB_PROJECT": "rlvr-analysis", "WANDB_API_KEY": secret},
+    )
+    assert secret not in rendered
+    assert "WANDB_API_KEY='set (***)'" in rendered
+
+    env = os.environ.copy()
+    env["WANDB_API_KEY"] = secret
+    dry_out = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "rlvr_analysis.cli",
+            "train",
+            "--exp",
+            "killswitch_kk",
+            "--dry-run",
+            "-o",
+            f"runs_root={tmp_path}",
+        ],
+        env=env,
+        text=True,
+    )
+    assert secret not in dry_out
+    assert "WANDB_API_KEY=" in dry_out
+    assert "set (***)" in dry_out
+
+
+def test_blank_existing_env_vars_and_env_example_off_vast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from rlvr_analysis.config import EnvSettings
+    from rlvr_analysis.constants import REPO_ROOT
+
+    # Pre-existing blank env vars (e.g. from shell or .env) must never hide GPUs,
+    # redirect caches to cwd, or shadow Vast.ai's CONTAINER_ID.
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("HF_HOME", "")
+    monkeypatch.setenv("TORCH_HOME", "")
+    monkeypatch.setenv("VAST_INSTANCE_ID", "")
+    monkeypatch.setenv("CONTAINER_ID", "424242")
+    monkeypatch.setenv("CACHE_ROOT", str(cache_root))
+
+    settings = EnvSettings(_env_file=None)
+    assert settings.vast_instance_id == 424242
+
+    sub_env = settings.build_subprocess_env()
+    assert "CUDA_VISIBLE_DEVICES" not in sub_env
+    assert sub_env["HF_HOME"] == str(cache_root / "huggingface")
+    assert sub_env["TORCH_HOME"] == str(cache_root / "torch")
+
+    settings.apply_runtime_env(create_cache_dirs=True)
+    assert "CUDA_VISIBLE_DEVICES" not in os.environ
+    assert os.environ["HF_HOME"] == str(cache_root / "huggingface")
+
+    # Without CACHE_ROOT, blank HF_HOME is stripped rather than left as ""
+    monkeypatch.delenv("CACHE_ROOT", raising=False)
+    monkeypatch.setenv("HF_HOME", "")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    sub_no_cache = EnvSettings(_env_file=None).build_subprocess_env()
+    assert "HF_HOME" not in sub_no_cache
+    assert sub_no_cache["CUDA_VISIBLE_DEVICES"] == "0,1"
+
+    # Copying .env.example off Vast must not try to mkdir /workspace/.cache
+    for key in (
+        "CACHE_ROOT",
+        "HF_HOME",
+        "TORCH_HOME",
+        "VLLM_CACHE_ROOT",
+        "WANDB_DIR",
+        "RAY_TMPDIR",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    example_settings = EnvSettings(_env_file=REPO_ROOT / ".env.example")
+    assert example_settings.cache_root is None
+    assert example_settings.resolved_cache_dirs() == {}
+
+
+def test_eval_adapter_tag_distinguishes_runs() -> None:
+    from rlvr_analysis.eval.eval_checkpoint import eval_adapter_tag
+
+    assert eval_adapter_tag(None) == "base"
+    assert eval_adapter_tag("none") == "base"
+    r32 = eval_adapter_tag("runs/post1_kk_r32_s1/checkpoints/step_500")
+    r1 = eval_adapter_tag("runs/post1_kk_r1_s1/checkpoints/step_500")
+    assert r32 == "post1_kk_r32_s1_step_500"
+    assert r1 == "post1_kk_r1_s1_step_500"
+    assert r32 != r1
+    assert eval_adapter_tag("runs/post1_kk_sft_r32/checkpoints/final") == "post1_kk_sft_r32_final"
+    assert eval_adapter_tag("custom_dir/adapter_v1") == "custom_dir_adapter_v1"
+
+
+def test_legacy_kk_parquet_without_perturbation_loads_cleanly(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from rlvr_analysis.schemas import KKExtraInfo, load_dataset_rows
+
+    legacy_row = {
+        "data_source": "kk",
+        "prompt": [{"role": "user", "content": "Puzzle?"}],
+        "prompt_text": "Puzzle?",
+        "ability": "logic",
+        "reward_model": {"style": "rule", "ground_truth": '{"Alice": "knight"}'},
+        "extra_info": {
+            "prompt_id": "kk_val_00001",
+            "split": "val",
+            "difficulty": "n=3",
+            "n_people": 3,
+            "signature": "abc123",
+            "question": "Puzzle?",
+        },
+    }
+    pq = tmp_path / "legacy_kk.parquet"
+    pd.DataFrame([legacy_row]).to_parquet(pq, index=False)
+    (loaded,) = load_dataset_rows(pq)
+    assert isinstance(loaded.extra_info, KKExtraInfo)
+    assert loaded.extra_info.perturbation == "none"
+
+
+def test_step0_audit_fails_loudly_when_kk_dataset_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datasets
+
+    from rlvr_analysis.config import WorkspacePaths
+    from rlvr_analysis.constants import TaskName
+    from rlvr_analysis.eval.step0_audit import _load_eval_questions
+
+    def _boom(*_a: object, **_kw: object) -> object:
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(datasets, "load_dataset", _boom)
+    ws = WorkspacePaths(processed_data_dir=tmp_path / "empty_processed")
+    with pytest.raises(RuntimeError, match="refusing to silently fall back"):
+        _load_eval_questions(TaskName.KK, ws)

@@ -38,8 +38,10 @@ from rlvr_analysis.constants import (
     HYDRA_CONFIG_NAME,
     IM_END_TOKEN,
     JSONL_GZ_SUFFIX,
+    MASKED_SECRET,
     MODEL_CONFIG_FILENAME,
     PASSTHROUGH_CHAT_TEMPLATE,
+    SECRET_ENV_VARS,
     STALL_EXIT_CODE,
     TEXT_ENCODING,
     TOKENIZER_CONFIG_FILENAME,
@@ -74,6 +76,35 @@ _EOS_TOKEN_ID_KEY = "eos_token_id"
 _VERL_LOGGERS_CONSOLE = "['console']"
 _VERL_LOGGERS_CONSOLE_WANDB = "['console','wandb']"
 _GZIP_COMPRESS_LEVEL = 6
+_HF_PUSH_MAX_ATTEMPTS = 4
+_HF_PUSH_BASE_BACKOFF_SEC = 5.0
+
+
+def push_hf_with_retries(
+    sync_fn: Callable[[], Any],
+    *,
+    max_attempts: int = _HF_PUSH_MAX_ATTEMPTS,
+    base_backoff_sec: float = _HF_PUSH_BASE_BACKOFF_SEC,
+) -> None:
+    """Run final HF Hub push with exponential backoff so transient Hub outages self-heal."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            sync_fn()
+            return
+        except Exception as exc:
+            if attempt + 1 >= attempts:
+                raise
+            delay = base_backoff_sec * (2**attempt)
+            logger.warning(
+                "HF Hub push attempt %d/%d failed (%s); retrying in %.1fs...",
+                attempt + 1,
+                attempts,
+                exc,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
 
 
 def _write_view_json(dst: Path, payload: dict[str, Any], src: Path) -> None:
@@ -372,6 +403,7 @@ def _run_with_tee_and_watcher(
                     milestone_steps=milestones,
                     lora_stats_path=paths.lora_stats_file,
                     is_final=False,
+                    require_verl_marker=True,
                 )
                 compress_train_rollouts(paths.rollouts_train_dir, keep_newest_uncompressed=True)
 
@@ -501,6 +533,16 @@ def run_verl_with_resilience(
     return 1
 
 
+def format_dry_run_command(cmd: list[str], env_updates: dict[str, str]) -> str:
+    """Format the resolved `verl` CLI command and env exports for `--dry-run`, masking secrets."""
+    lines = ["=== DRY RUN (verl command) ==="]
+    for k, v in env_updates.items():
+        rendered = MASKED_SECRET if k in SECRET_ENV_VARS else v
+        lines.append(f"export {k}={shlex.quote(rendered)}")
+    lines.append(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
+    return "\n".join(lines) + "\n"
+
+
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     ws = WorkspacePaths.from_config(cfg)
@@ -509,13 +551,33 @@ def main(cfg: DictConfig) -> None:
 
     if bool(cfg.dry_run):
         cmd, env_updates = build_verl_command(cfg, paths, env_settings=settings)
-        lines = ["=== DRY RUN (verl command) ==="]
-        lines.extend(f"export {k}={shlex.quote(v)}" for k, v in env_updates.items())
-        lines.append(" \\\n  ".join(shlex.quote(arg) for arg in cmd))
-        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.write(format_dry_run_command(cmd, env_updates))
         return
 
     settings.apply_runtime_env(create_cache_dirs=True)
+
+    def _push_hf() -> None:
+        sync_hf_artifacts(
+            SyncMode.PUSH,
+            subpath=paths.root,
+            repo=cfg.logging.get("hf_backup_repo"),
+            cfg_enabled=cfg.logging.get("hf_sync_enabled"),
+            settings=settings,
+            ws=ws,
+        )
+
+    # If training already succeeded locally (TRAINED exists) but the final HF push failed earlier,
+    # never relaunch verl from step 0 (latest/ was already finalized); just retry the push + DONE.
+    if paths.trained_file.exists() and not paths.done_file.exists():
+        logger.info(
+            "Run %s already finished training (%s present); retrying final HF Hub sync only.",
+            cfg.exp_name,
+            paths.trained_file,
+        )
+        push_hf_with_retries(_push_hf)
+        paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
+        return
+
     view_dir = prepare_verl_model_dir(
         hf_path=str(cfg.model.hf_path),
         template=PromptTemplate(cfg.task.template),
@@ -553,16 +615,6 @@ def main(cfg: DictConfig) -> None:
 
     env = settings.build_subprocess_env(env_updates)
     milestones = {int(s) for s in cfg.task.milestone_steps}
-
-    def _push_hf() -> None:
-        sync_hf_artifacts(
-            SyncMode.PUSH,
-            subpath=paths.root,
-            repo=cfg.logging.get("hf_backup_repo"),
-            cfg_enabled=cfg.logging.get("hf_sync_enabled"),
-            settings=settings,
-            ws=ws,
-        )
 
     stall_sec = (
         float(settings.stall_timeout_minutes) * 60.0 if settings.stall_timeout_minutes > 0 else None
@@ -609,7 +661,9 @@ def main(cfg: DictConfig) -> None:
             is_final=(exit_code == 0),
         )
         if exit_code == 0:
-            paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
+            # Record durable local training completion before network uploads so a failed HF push
+            # never triggers a full retrain on resume (only a sync retry).
+            paths.trained_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
             if bool(cfg.logging.use_wandb) and bool(cfg.eval.get("log_wandb_table", True)):
                 with contextlib.suppress(Exception):
                     table_rows = collect_verl_eval_table_rows(
@@ -626,10 +680,25 @@ def main(cfg: DictConfig) -> None:
                         table_key=WANDB_MILESTONE_TABLE_KEY,
                         run_id=wandb_run_id,
                     )
-        try:
-            _push_hf()
-        except Exception as exc:
-            logger.warning("HF Hub backup failed: %s", exc)
+            try:
+                push_hf_with_retries(_push_hf)
+            except Exception as exc:
+                logger.error(
+                    "Final HF Hub backup failed after retries (training preserved via %s; "
+                    "re-running will retry sync only without retraining). Refusing to write %s: %s",
+                    paths.trained_file,
+                    paths.done_file,
+                    exc,
+                )
+                raise
+            # Write DONE only after final W&B table upload and HF Hub backup succeed, so
+            # external watchers (`rlvr watch --auto-stop-on-done`) never stop mid-upload.
+            paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
+        else:
+            try:
+                _push_hf()
+            except Exception as exc:
+                logger.warning("Best-effort HF Hub backup after failed run failed: %s", exc)
 
 
 if __name__ == "__main__":

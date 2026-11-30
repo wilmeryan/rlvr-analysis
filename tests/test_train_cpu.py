@@ -346,3 +346,28 @@ def test_sft_replay_fails_loudly_without_source_rollouts(
     with pytest.raises(FileNotFoundError, match="No rollout JSONL files"):
         run_entrypoint(run_sft_replay, *SFT_OVERRIDES, "exp_name=sft_missing")
     assert not RunPaths(root=Path("runs") / "sft_missing").done_file.exists()
+
+
+def test_sft_replay_rerun_clears_stale_lora_stats_and_done(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    _write_source_rollouts("src_run", n_steps=1)
+    paths = RunPaths(root=Path("runs") / "sft_rerun")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    # Seed stale lora_stats.jsonl at step=2 (the exact step this 1-epoch rerun will finish at)
+    write_jsonl(
+        paths.lora_stats_file, [{"step": 2, "layer": 0, "module": "q_proj", "norm_B": 999.0}]
+    )
+    paths.done_file.write_text("stale\n")
+
+    run_entrypoint(
+        run_sft_replay,
+        *SFT_OVERRIDES,
+        "algo.mode=last_batch",
+        "algo.epochs=1",
+        "exp_name=sft_rerun",
+    )
+    stats = read_jsonl(paths.lora_stats_file)
+    assert len(stats) == len(EXPECTED_TARGETS) * N_LAYERS
+    assert all(s["norm_B"] < 999.0 for s in stats)
+    assert paths.done_file.read_text() == "ok\n"
