@@ -1,0 +1,11 @@
+# Offline / local logging preset (disables W&B and HF Hub artifact sync)
+use_wandb: false
+wandb_project: null
+wandb_entity: null
+hf_backup_repo: null
+hf_sync_enabled: false
+tags:
+  - ${post}
+  - ${task.name}
+  - r${lora.rank}
+  - seed${seed}

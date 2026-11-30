@@ -12,5 +12,5 @@ target_modules:
   - gate_proj
   - up_proj
   - down_proj
-init_adapter_dir: ${artifacts_root}/init_adapters/r32_seed${lora.init_seed}
+init_adapter_dir: ${artifacts_root}/init_adapters/r${lora.rank}_seed${lora.init_seed}
 default_lr: 1e-4

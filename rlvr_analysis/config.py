@@ -42,6 +42,7 @@ from rlvr_analysis.constants import (
     MASKED_SECRET,
     PROCESSED_DATA_DIR,
     RUNS_DIRNAME,
+    RUNTIME_VERSIONS_FILENAME,
     SUMMARY_FILENAME,
     SVD_BRIDGE_DIRNAME,
     SVD_TRAJECTORY_FILENAME,
@@ -196,6 +197,10 @@ class RunPaths(_PathLayout):
     @property
     def git_commit_file(self) -> Path:
         return self.root / "git_commit.txt"
+
+    @property
+    def runtime_versions_file(self) -> Path:
+        return self.root / RUNTIME_VERSIONS_FILENAME
 
     @property
     def wandb_id_file(self) -> Path:
