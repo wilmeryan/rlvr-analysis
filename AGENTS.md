@@ -32,14 +32,14 @@ This repository houses the reusable RLVR training, evaluation, rollout-autopsy, 
    - Strip optimizer state from non-latest milestone checkpoints; keep optimizer only in overwritten `latest/` for Vast.ai resume.
 
 4. **Freeze List Discipline:**
-   - Before adding new baselines, losses, datasets, or interpretability scripts, check `experiments/post1_switch_vs_skill/prereg_spec.md` Section 7 (Freeze List). Do not introduce scope creep into Post 1.
+   - Before adding new baselines, losses, datasets, or interpretability scripts, check `experiments/post1/prereg_spec.md` (local-only, gitignored) Section 7 (Freeze List). Do not introduce scope creep into Post 1.
 
 ---
 
 ## Repo Layout & Workflow
 
 - `configs/` — Hydra config groups (`model/`, `algo/`, `task/`, `lora/`, `infra/`, `logging/`, `exp/`). Hydra `run.dir` is routed to `runs/${exp_name}/hydra` (never root `outputs/`).
-- `experiments/<post>/` — Git-tracked per-post specs (`prereg_spec.md`), declarative sweeps (`sweep.yaml`), runbooks (`runbook.md`), and exploratory `notebooks/` (strip outputs via `make nb-clean` before committing).
+- `experiments/<post>/` — Declarative sweeps (`sweep.yaml`) and exploratory `notebooks/` (strip outputs via `make nb-clean` before committing); per-post `prereg_spec.md` and `runbook.md` are kept local-only (gitignored).
 - `rlvr_analysis/` — Installable Python package (`cli.py` Typer entrypoint `rlvr`, plus `data/`, `train/`, `eval/`, `autopsy/`, `plots/`).
   - `constants.py` — all enums and literal constants (file names, tokens, env var names, defaults). Add a named constant or enum member here instead of repeating a string literal.
   - `schemas.py` — Pydantic models for every record we write or exchange (dataset rows, `lora_stats.jsonl` / `metrics.jsonl` rows, eval summaries). Field names and order are the on-disk artifact contract; use `BaseModel`, not `dataclass` or ad-hoc dicts.

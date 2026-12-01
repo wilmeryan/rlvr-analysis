@@ -23,7 +23,7 @@ OVERRIDES ?=
 RUN ?= post1_kk_r32_s1
 CKPT ?=
 TASK ?= kk
-SWEEP ?= experiments/post1_switch_vs_skill/sweep.yaml
+SWEEP ?= experiments/post1/sweep.yaml
 NAME ?= rlvr_job
 CMD ?=
 
