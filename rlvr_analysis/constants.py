@@ -178,6 +178,14 @@ class VastInstanceStatus(StrEnumBase):
     UNKNOWN = "unknown"
 
 
+class VastPreset(StrEnumBase):
+    """Hardware search & provisioning presets for `rlvr vast`."""
+
+    DRYRUN = "dryrun"
+    H100_1GPU = "h100_1gpu"
+    H100_2GPU = "h100_2gpu"
+
+
 class PlotSeries(StrEnumBase):
     R32 = "r32"
     R1 = "r1"
@@ -456,6 +464,12 @@ SMOKE_FINAL_MILESTONE_STEP: Final[int] = 2
 
 VAST_API_BASE_URL: Final[str] = "https://console.vast.ai/api/v0"
 VAST_SSH_USER: Final[str] = "root"
+VAST_DEFAULT_IMAGE: Final[str] = "verlai/verl:vllm011.latest"
+VAST_DEFAULT_LABEL: Final[str] = "rlvr-analysis"
+VAST_DEFAULT_REPO_URL: Final[str] = "https://github.com/wilmeryan/rlvr-analysis.git"
+VAST_DEFAULT_BRANCH: Final[str] = "main"
+VAST_REMOTE_CACHE_ROOT: Final[str] = "/workspace/.cache"
+VAST_RUNTYPE_SSH: Final[str] = "ssh"
 DEFAULT_REMOTE_DIR: Final[str] = "/workspace/rlvr-analysis"
 DEFAULT_SSH_PORT: Final[int] = 22
 IDLE_GPU_UTIL_PCT: Final[float] = 5.0

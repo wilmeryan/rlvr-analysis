@@ -1,14 +1,18 @@
-"""Vast.ai instance lifecycle (API status, safe auto-stop) and external SSH/API job health watcher."""
+"""Vast.ai instance lifecycle (search, create, bootstrap, remote tmux jobs, safe auto-stop) and watcher."""
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+from pathlib import Path
 from string import Template
 from typing import Annotated, Any
 
@@ -25,9 +29,16 @@ from rlvr_analysis.constants import (
     TEXT_ENCODING,
     TRAIN_LOG_FILENAME,
     VAST_API_BASE_URL,
+    VAST_DEFAULT_BRANCH,
+    VAST_DEFAULT_IMAGE,
+    VAST_DEFAULT_LABEL,
+    VAST_DEFAULT_REPO_URL,
+    VAST_REMOTE_CACHE_ROOT,
+    VAST_RUNTYPE_SSH,
     VAST_SSH_USER,
     EnvVar,
     VastInstanceStatus,
+    VastPreset,
     WatchAlertKind,
 )
 
@@ -66,6 +77,10 @@ class VastInstanceInfo(_OpsModel):
 
     instance_id: int
     status: str
+    gpu_name: NonEmptyStr = None
+    num_gpus: LenientInt = None
+    label: NonEmptyStr = None
+    image: NonEmptyStr = Field(default=None, validation_alias="image_uuid")
     dph_total: LenientFloat = None
     gpu_util: LenientFloat = None
     disk_space_gb: LenientFloat = Field(default=None, validation_alias="disk_space")
@@ -90,6 +105,85 @@ class VastInstanceInfo(_OpsModel):
     @property
     def is_running(self) -> bool:
         return self.status == VastInstanceStatus.RUNNING
+
+    @property
+    def ssh_target(self) -> str | None:
+        return f"{VAST_SSH_USER}@{self.ssh_host}" if self.ssh_host else None
+
+
+class VastOfferSpec(_OpsModel):
+    """Search & provisioning filter criteria for Vast.ai GPU offers."""
+
+    num_gpus: int = 1
+    gpu_names: tuple[str, ...] = ()
+    min_vram_gb: float = 22.0
+    min_disk_gb: int = 80
+    max_dph: float | None = None
+    min_inet_down: float = 200.0
+    min_reliability: float = 0.95
+    min_cuda: float = 12.1
+    verified_only: bool = True
+    image: str = VAST_DEFAULT_IMAGE
+
+
+class VastOffer(_OpsModel):
+    """One rentable Vast.ai marketplace offer parsed from `/api/v0/bundles/`."""
+
+    offer_id: int = Field(validation_alias="id")
+    gpu_name: NonEmptyStr = None
+    num_gpus: LenientInt = None
+    gpu_ram_mb: LenientFloat = Field(default=None, validation_alias="gpu_ram")
+    dph_total: LenientFloat = None
+    disk_space_gb: LenientFloat = Field(default=None, validation_alias="disk_space")
+    inet_down: LenientFloat = None
+    reliability: LenientFloat = Field(default=None, validation_alias="reliability2")
+    cuda_max_good: LenientFloat = None
+    geolocation: NonEmptyStr = None
+
+    @property
+    def vram_gb(self) -> float | None:
+        return round(self.gpu_ram_mb / 1024.0, 1) if self.gpu_ram_mb is not None else None
+
+
+VAST_PRESETS: dict[VastPreset, VastOfferSpec] = {
+    VastPreset.DRYRUN: VastOfferSpec(
+        num_gpus=1,
+        gpu_names=(
+            "RTX 3090",
+            "RTX 4090",
+            "L4",
+            "A10G",
+            "RTX A5000",
+            "RTX 4000 Ada",
+        ),
+        min_vram_gb=22.0,
+        min_disk_gb=80,
+        max_dph=0.60,
+        min_inet_down=200.0,
+        min_reliability=0.95,
+        min_cuda=12.1,
+    ),
+    VastPreset.H100_1GPU: VastOfferSpec(
+        num_gpus=1,
+        gpu_names=("H100 SXM",),
+        min_vram_gb=78.0,
+        min_disk_gb=180,
+        max_dph=3.50,
+        min_inet_down=300.0,
+        min_reliability=0.95,
+        min_cuda=12.1,
+    ),
+    VastPreset.H100_2GPU: VastOfferSpec(
+        num_gpus=2,
+        gpu_names=("H100 SXM",),
+        min_vram_gb=78.0,
+        min_disk_gb=200,
+        max_dph=7.50,
+        min_inet_down=300.0,
+        min_reliability=0.95,
+        min_cuda=12.1,
+    ),
+}
 
 
 class RemoteRunSnapshot(_OpsModel):
@@ -182,6 +276,385 @@ def maybe_auto_stop_vast_instance(
     except Exception as exc:
         logger.error("Failed to auto-stop Vast.ai instance %s: %s", cfg.vast_instance_id, exc)
         return False
+
+
+def normalize_gpu_name(name: str) -> str:
+    """Normalize Vast.ai GPU names (`RTX_4090` -> `RTX 4090`) to REST API format."""
+    return " ".join(name.replace("_", " ").split())
+
+
+def build_vast_search_query(spec: VastOfferSpec, *, limit: int = 10) -> dict[str, Any]:
+    """Translate a `VastOfferSpec` into the JSON payload for `POST /api/v0/bundles/`."""
+    query: dict[str, Any] = {
+        "rentable": {"eq": True},
+        "rented": {"eq": False},
+        "num_gpus": {"eq": int(spec.num_gpus)},
+        "gpu_ram": {"gte": round(spec.min_vram_gb * 1024)},
+        "disk_space": {"gte": int(spec.min_disk_gb)},
+        "allocated_storage": int(spec.min_disk_gb),
+        "inet_down": {"gte": float(spec.min_inet_down)},
+        "reliability2": {"gte": float(spec.min_reliability)},
+        "cuda_max_good": {"gte": float(spec.min_cuda)},
+        "order": [["dph_total", "asc"]],
+        "limit": max(1, int(limit)),
+        "type": "ondemand",
+    }
+    if spec.verified_only:
+        query["verified"] = {"eq": True}
+    if spec.gpu_names:
+        normalized = [normalize_gpu_name(g) for g in spec.gpu_names]
+        query["gpu_name"] = {"eq": normalized[0]} if len(normalized) == 1 else {"in": normalized}
+    if spec.max_dph is not None:
+        query["dph_total"] = {"lte": float(spec.max_dph)}
+    return query
+
+
+def search_vast_offers(
+    spec: VastOfferSpec,
+    api_key: str,
+    *,
+    limit: int = 10,
+) -> list[VastOffer]:
+    """Query Vast.ai marketplace for rentable GPU offers matching `spec`, cheapest first."""
+    payload = build_vast_search_query(spec, limit=limit)
+    data = _vast_api_request("POST", "bundles/", api_key=api_key, payload=payload)
+    raw_offers = data.get("offers", [])
+    if not isinstance(raw_offers, list):
+        return []
+    offers = [VastOffer.model_validate(item) for item in raw_offers if isinstance(item, dict)]
+    return sorted(offers, key=lambda o: o.dph_total if o.dph_total is not None else float("inf"))
+
+
+def list_vast_instances(api_key: str) -> list[VastInstanceInfo]:
+    """List all Vast.ai instances belonging to this account."""
+    data = _vast_api_request("GET", "instances/", api_key=api_key)
+    raw = data.get("instances", [])
+    if not isinstance(raw, list):
+        return []
+    out: list[VastInstanceInfo] = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("id") is not None:
+            out.append(VastInstanceInfo.from_api(int(item["id"]), item))
+    return sorted(out, key=lambda i: i.instance_id)
+
+
+def build_vast_create_payload(
+    *,
+    image: str = VAST_DEFAULT_IMAGE,
+    disk_gb: int = 80,
+    label: str = VAST_DEFAULT_LABEL,
+) -> dict[str, Any]:
+    """Build the `PUT /api/v0/asks/{offer_id}/` contract-creation payload."""
+    return {
+        "image": str(image),
+        "disk": int(disk_gb),
+        "runtype": VAST_RUNTYPE_SSH,
+        "label": str(label),
+    }
+
+
+def create_vast_instance(
+    offer_id: int,
+    api_key: str,
+    *,
+    image: str = VAST_DEFAULT_IMAGE,
+    disk_gb: int = 80,
+    label: str = VAST_DEFAULT_LABEL,
+) -> int:
+    """Rent Vast.ai offer `offer_id` and return the new contract (`instance_id`)."""
+    payload = build_vast_create_payload(image=image, disk_gb=disk_gb, label=label)
+    data = _vast_api_request("PUT", f"asks/{int(offer_id)}/", api_key=api_key, payload=payload)
+    contract_id = data.get("new_contract")
+    if contract_id is None:
+        raise RuntimeError(f"Vast.ai offer {offer_id} did not return new_contract: {data}")
+    logger.info("Created Vast.ai instance %d from offer %d.", int(contract_id), int(offer_id))
+    return int(contract_id)
+
+
+def start_vast_instance(instance_id: int, api_key: str) -> bool:
+    """Resume a stopped Vast.ai instance."""
+    _vast_api_request(
+        "PUT",
+        f"instances/{int(instance_id)}/",
+        api_key=api_key,
+        payload={"state": VastInstanceStatus.RUNNING.value},
+    )
+    logger.info("Sent START request to Vast.ai instance %d.", int(instance_id))
+    return True
+
+
+def destroy_vast_instance(instance_id: int, api_key: str) -> bool:
+    """Permanently destroy a Vast.ai instance (halts storage billing and deletes disk)."""
+    _vast_api_request("DELETE", f"instances/{int(instance_id)}/", api_key=api_key)
+    logger.info("Destroyed Vast.ai instance %d.", int(instance_id))
+    return True
+
+
+_ENV_VAST_ID_RE = re.compile(r"^\s*VAST_INSTANCE_ID\s*=")
+_ENV_CACHE_ROOT_SET_RE = re.compile(r"^\s*CACHE_ROOT\s*=\s*\S+")
+_ENV_CACHE_ROOT_COMMENT_RE = re.compile(r"^\s*#?\s*CACHE_ROOT\s*=")
+
+
+def render_remote_env_text(
+    local_env_text: str,
+    *,
+    cache_root: str = VAST_REMOTE_CACHE_ROOT,
+) -> str:
+    """Sanitize a local `.env` for upload to Vast.ai (drop `VAST_INSTANCE_ID`, set `CACHE_ROOT`)."""
+    has_active_cache_root = any(
+        _ENV_CACHE_ROOT_SET_RE.match(ln) for ln in local_env_text.splitlines()
+    )
+    rendered: list[str] = []
+    cache_written = has_active_cache_root
+    for line in local_env_text.splitlines():
+        if _ENV_VAST_ID_RE.match(line):
+            rendered.append("# VAST_INSTANCE_ID=  # omitted on remote so CONTAINER_ID is used")
+            continue
+        if not cache_written and _ENV_CACHE_ROOT_COMMENT_RE.match(line):
+            rendered.append(f"CACHE_ROOT={cache_root}")
+            cache_written = True
+            continue
+        rendered.append(line)
+    if not cache_written:
+        rendered.append(f"CACHE_ROOT={cache_root}")
+    return "\n".join(rendered) + "\n"
+
+
+def _require_ssh_endpoint(info: VastInstanceInfo) -> tuple[str, int]:
+    if not info.ssh_target or info.ssh_port is None:
+        raise RuntimeError(
+            f"Vast.ai instance {info.instance_id} (status={info.status}) has no SSH endpoint yet."
+        )
+    return info.ssh_target, int(info.ssh_port)
+
+
+def _ssh_base_args(
+    info: VastInstanceInfo,
+    *,
+    batch: bool = True,
+    timeout_sec: int = 15,
+) -> list[str]:
+    target, port = _require_ssh_endpoint(info)
+    opts = [
+        "ssh",
+        "-o",
+        f"ConnectTimeout={int(timeout_sec)}",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]
+    if batch:
+        opts.extend(["-o", "BatchMode=yes"])
+    opts.extend(["-p", str(port), target])
+    return opts
+
+
+def wait_for_vast_ssh(
+    instance_id: int,
+    api_key: str,
+    *,
+    timeout_sec: float = 600.0,
+    poll_interval_sec: float = 10.0,
+) -> VastInstanceInfo:
+    """Wait until Vast.ai instance `instance_id` is running and responds to SSH."""
+    deadline = time.monotonic() + float(timeout_sec)
+    last_status = VastInstanceStatus.UNKNOWN.value
+    while time.monotonic() <= deadline:
+        info = fetch_vast_instance(instance_id, api_key)
+        last_status = info.status
+        if info.is_running and info.ssh_target and info.ssh_port is not None:
+            probe = subprocess.run(
+                [*_ssh_base_args(info, batch=True, timeout_sec=10), "echo ready"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0 and "ready" in probe.stdout:
+                return info
+        time.sleep(max(1.0, float(poll_interval_sec)))
+    raise TimeoutError(
+        f"Timed out after {timeout_sec:.0f}s waiting for Vast.ai instance {instance_id} "
+        f"(last status={last_status}) to accept SSH."
+    )
+
+
+def upload_remote_env(
+    info: VastInstanceInfo,
+    *,
+    local_env_path: Path,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+) -> None:
+    """Upload a remote-sanitized copy of `.env` via `scp` with `0600` permissions."""
+    if not local_env_path.exists():
+        raise FileNotFoundError(f"Local env file not found: {local_env_path}")
+    target, port = _require_ssh_endpoint(info)
+    rendered = render_remote_env_text(local_env_path.read_text(encoding=TEXT_ENCODING))
+
+    subprocess.run(
+        [*_ssh_base_args(info), f"mkdir -p {shlex.quote(remote_dir)}"],
+        check=True,
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix="rlvr_vast_env_", suffix=".env")
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding=TEXT_ENCODING) as fh:
+            fh.write(rendered)
+        remote_env = f"{remote_dir.rstrip('/')}/.env"
+        subprocess.run(
+            [
+                "scp",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-P",
+                str(port),
+                str(tmp_path),
+                f"{target}:{remote_env}",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [*_ssh_base_args(info), f"chmod 600 {shlex.quote(remote_env)}"],
+            check=True,
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def bootstrap_vast_instance(
+    info: VastInstanceInfo,
+    *,
+    repo_url: str = VAST_DEFAULT_REPO_URL,
+    branch: str = VAST_DEFAULT_BRANCH,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+    local_env_path: Path | None = None,
+) -> None:
+    """Clone/update repo on Vast.ai, upload `.env` (if provided), and run `scripts/setup_vast.sh`."""
+    parent_dir = str(Path(remote_dir).parent)
+    q_dir = shlex.quote(remote_dir)
+    q_parent = shlex.quote(parent_dir)
+    q_repo = shlex.quote(repo_url)
+    q_branch = shlex.quote(branch)
+
+    clone_or_update = (
+        f"set -euo pipefail; mkdir -p {q_parent}; "
+        f"if [ -d {q_dir}/.git ]; then "
+        f"cd {q_dir} && git fetch origin && git checkout {q_branch} && git pull --ff-only origin {q_branch}; "
+        f"else git clone --branch {q_branch} {q_repo} {q_dir}; fi"
+    )
+    subprocess.run([*_ssh_base_args(info), clone_or_update], check=True)
+
+    if local_env_path is not None and local_env_path.exists():
+        upload_remote_env(info, local_env_path=local_env_path, remote_dir=remote_dir)
+
+    subprocess.run(
+        [*_ssh_base_args(info), f"cd {q_dir} && bash scripts/setup_vast.sh"],
+        check=True,
+    )
+
+
+def wrap_remote_command_with_auto_stop(cmd: str) -> str:
+    """Wrap a remote job command so it pushes HF artifacts and stops the Vast instance when done."""
+    return (
+        f"( {cmd} ); rc=$?; "
+        "python3 -m rlvr_analysis.cli sync --mode push || true; "
+        "python3 -m rlvr_analysis.cli vast stop || true; "
+        "exit $rc"
+    )
+
+
+def launch_remote_tmux_job(
+    info: VastInstanceInfo,
+    *,
+    name: str,
+    cmd: str,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+    git_pull: bool = False,
+    local_env_path: Path | None = None,
+    auto_stop: bool = False,
+) -> None:
+    """Start `cmd` inside a detached remote `tmux` session on Vast.ai via `rlvr tmux`."""
+    if local_env_path is not None and local_env_path.exists():
+        upload_remote_env(info, local_env_path=local_env_path, remote_dir=remote_dir)
+
+    q_dir = shlex.quote(remote_dir)
+    if git_pull:
+        subprocess.run(
+            [*_ssh_base_args(info), f"cd {q_dir} && git pull --ff-only"],
+            check=True,
+        )
+
+    effective_cmd = wrap_remote_command_with_auto_stop(cmd) if auto_stop else cmd
+    remote_launch = (
+        f"cd {q_dir} && python3 -m rlvr_analysis.cli tmux "
+        f"--name {shlex.quote(name)} --cmd {shlex.quote(effective_cmd)}"
+    )
+    subprocess.run([*_ssh_base_args(info), remote_launch], check=True)
+
+
+def pull_remote_path(
+    info: VastInstanceInfo,
+    *,
+    remote_path: str,
+    local_path: Path,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+) -> None:
+    """Copy a file or directory down from Vast.ai via `scp -r`."""
+    target, port = _require_ssh_endpoint(info)
+    full_remote = (
+        remote_path
+        if remote_path.startswith("/")
+        else f"{remote_dir.rstrip('/')}/{remote_path.lstrip('/')}"
+    )
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "scp",
+            "-r",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-P",
+            str(port),
+            f"{target}:{full_remote}",
+            str(local_path),
+        ],
+        check=True,
+    )
+
+
+def open_vast_ssh(
+    info: VastInstanceInfo,
+    *,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+) -> int:
+    """Open an interactive SSH shell in `remote_dir` on Vast.ai."""
+    target, port = _require_ssh_endpoint(info)
+    q_dir = shlex.quote(remote_dir)
+    proc = subprocess.run(
+        [
+            "ssh",
+            "-t",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-p",
+            str(port),
+            target,
+            f"cd {q_dir} 2>/dev/null || true; exec $SHELL -l",
+        ],
+        check=False,
+    )
+    return int(proc.returncode)
 
 
 # Runs on the remote host with only the stdlib; `$placeholders` are filled from the constants
