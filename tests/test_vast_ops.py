@@ -211,7 +211,7 @@ def test_bootstrap_and_launch_remote_tmux_job_commands(
     assert "rlvr_analysis.cli tmux --name smoke" in launch_line
     assert "make smoke-test" in launch_line
     assert "rlvr_analysis.cli sync --mode push" in launch_line
-    assert "rlvr_analysis.cli vast stop" in launch_line
+    assert "rlvr_analysis.cli vast stop --id 99" in launch_line
 
 
 def test_ensure_vast_ssh_key_registers_local_pubkey_when_account_empty(

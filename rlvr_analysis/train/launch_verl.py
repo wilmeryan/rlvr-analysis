@@ -350,6 +350,8 @@ def build_verl_command(
         "actor_rollout_ref.rollout.tensor_model_parallel_size": cfg.infra.tensor_model_parallel_size,
         "actor_rollout_ref.rollout.gpu_memory_utilization": cfg.infra.vllm_gpu_memory_utilization,
         "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": cfg.infra.log_prob_micro_batch_size_per_gpu,
+        # Qwen3-8B embed_tokens is 151936x4096 fp32 (~2.49 GB), exceeding verl's 2048 MB default bucket.
+        "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes": 4096,
         "actor_rollout_ref.rollout.val_kwargs.do_sample": True,
         "actor_rollout_ref.rollout.val_kwargs.temperature": cfg.eval.temperature,
         "actor_rollout_ref.rollout.val_kwargs.top_p": cfg.eval.top_p,

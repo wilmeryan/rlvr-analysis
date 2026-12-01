@@ -45,6 +45,16 @@ fi
 echo "=== GPU & Disk Health ==="
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+  # Newer Vast.ai hosts (e.g. NVIDIA driver 580+/610+) can fail with CUDA Error 803 when
+  # container ld.so.conf.d points to older /usr/local/cuda-*/compat/libcuda.so ahead of host libcuda.
+  if grep -rl "/compat" /etc/ld.so.conf.d/ >/dev/null 2>&1 && [[ -f /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]]; then
+    if ! python3 -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+      echo "  [FIX] Removing stale cuda-compat ldconfig entries shadowing host libcuda..."
+      rm -f /etc/ld.so.conf.d/*compat*.conf 2>/dev/null || true
+      sed -i '/\/compat/d' /etc/ld.so.conf.d/*.conf 2>/dev/null || true
+      ldconfig || true
+    fi
+  fi
 else
   echo "WARNING: nvidia-smi not found (CPU-only machine?)."
 fi

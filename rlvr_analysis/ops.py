@@ -633,12 +633,13 @@ def bootstrap_vast_instance(
     )
 
 
-def wrap_remote_command_with_auto_stop(cmd: str) -> str:
+def wrap_remote_command_with_auto_stop(cmd: str, *, instance_id: int | None = None) -> str:
     """Wrap a remote job command so it pushes HF artifacts and stops the Vast instance when done."""
+    id_flag = f" --id {int(instance_id)}" if instance_id is not None else ""
     return (
         f"( {cmd} ); rc=$?; "
         "python3 -m rlvr_analysis.cli sync --mode push || true; "
-        "python3 -m rlvr_analysis.cli vast stop || true; "
+        f"python3 -m rlvr_analysis.cli vast stop{id_flag} || true; "
         "exit $rc"
     )
 
@@ -667,7 +668,9 @@ def launch_remote_tmux_job(
             check=True,
         )
 
-    effective_cmd = wrap_remote_command_with_auto_stop(cmd) if auto_stop else cmd
+    effective_cmd = (
+        wrap_remote_command_with_auto_stop(cmd, instance_id=info.instance_id) if auto_stop else cmd
+    )
     remote_launch = (
         f"cd {q_dir} && python3 -m rlvr_analysis.cli tmux "
         f"--name {shlex.quote(name)} --cmd {shlex.quote(effective_cmd)}"
