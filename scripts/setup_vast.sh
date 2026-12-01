@@ -56,20 +56,25 @@ if [[ "${AVAIL_GB}" -lt 120 ]]; then
 fi
 
 echo "=== Installing rlvr-analysis (editable) ==="
-pip install --no-build-isolation -e ".[dev]"
+python3 -m pip install --no-build-isolation -e ".[dev]"
 
 echo "=== Verifying Core Runtime Imports ==="
 python3 - <<'PY'
 import importlib
-for pkg in ["hydra", "omegaconf", "math_verify", "wandb", "huggingface_hub"]:
+for pkg in ["hydra", "omegaconf", "math_verify", "wandb", "huggingface_hub", "pydantic_settings"]:
     importlib.import_module(pkg)
     print(f"  [OK] {pkg}")
+missing_gpu = []
 for gpu_pkg in ["torch", "transformers", "peft", "vllm", "verl"]:
     try:
         m = importlib.import_module(gpu_pkg)
         print(f"  [OK] {gpu_pkg} ({getattr(m, '__version__', 'installed')})")
     except ImportError:
+        missing_gpu.append(gpu_pkg)
         print(f"  [MISSING] {gpu_pkg} (expected inside official verl + vLLM Vast.ai Docker image)")
+if missing_gpu:
+    print(f"  [HINT] If running inside a verl/vLLM base image, install missing packages without overwriting torch/vllm, e.g.:")
+    print(f"         python3 -m pip install --no-deps {' '.join(missing_gpu)}")
 PY
 
 echo "=== Non-Interactive Auth (W&B + HF Hub) ==="

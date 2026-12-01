@@ -1,9 +1,13 @@
 SHELL := /bin/bash
 UV ?= uv
 HAS_UV := $(shell command -v $(UV) 2>/dev/null)
-PYTHON ?= $(if $(HAS_UV),$(UV) run python,python3)
-RUFF ?= $(if $(HAS_UV),$(UV) run ruff,ruff)
-TY ?= $(if $(HAS_UV),$(UV) run ty,ty)
+# Prefer container python3 when a GPU runtime (verl/vllm) is already installed in it
+# (e.g., Vast.ai Docker images where `uv` may also be on PATH) so we don't spawn an empty .venv.
+HAS_GPU_RUNTIME := $(shell python3 -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('verl') or u.find_spec('vllm')) else 1)" 2>/dev/null && echo 1)
+USE_UV ?= $(if $(and $(HAS_UV),$(if $(HAS_GPU_RUNTIME),,1)),1,0)
+PYTHON ?= $(if $(filter 1 true TRUE,$(USE_UV)),$(UV) run python,python3)
+RUFF ?= $(if $(filter 1 true TRUE,$(USE_UV)),$(UV) run ruff,ruff)
+TY ?= $(if $(filter 1 true TRUE,$(USE_UV)),$(UV) run ty,ty)
 RLVR ?= $(PYTHON) -m rlvr_analysis.cli
 
 # `.env` is loaded & validated directly by `rlvr_analysis.config.EnvSettings` (pydantic-settings),
