@@ -1,4 +1,4 @@
-# `rlvr-analysis` — Switch vs. Skill in RLVR
+# `rlvr-analysis`
 
 [![CI](https://github.com/wilmeryan/rlvr-analysis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wilmeryan/rlvr-analysis/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
@@ -6,33 +6,124 @@
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
 
-Codebase for an ongoing **series of experiments and mechanistic interpretability analyses on GRPO / RLVR understanding**—investigating what reinforcement learning with verifiable rewards actually changes inside base language models, when low-rank updates merely surface pre-existing capabilities (*Switch*) versus build genuine multi-step reasoning (*Skill*), and how online policy-gradient updates differ from supervised replay.
+An experimental research harness for studying **RLVR (Reinforcement Learning with Verifiable Rewards)**, **LLM post-training**, and **LoRA dynamics** using rented **Vast.ai** GPUs.
 
-## Scope & Research Focus
+The repo is built to run controlled, reproducible LoRA post-training experiments on base language models and capture checkpoints, rollouts, and weight telemetry along the way—so behavioral evaluation and white-box interpretability analyses can be run offline against saved artifacts. *(Work in progress—research write-ups to follow.)*
 
-- **Controlled GRPO / Dr. GRPO Experiments:** Contrasting `r=1` vs. `r=32` PEFT LoRA on `Qwen3-8B-Base` (BF16, `verl` + vLLM) across high-prior `MATH` and official `Knights & Knaves` SAT deduction (`K-and-K/knights-and-knaves` `n=3..6` ID + `n=7,8` & `perturbed-knights-and-knaves` OOD).
-- **RLVR Interpretability & Model Diffing:** Pairing `pass@k` coverage curves, rollout failure-mode autopsies, and windowed MLE SFT replay with per-module LoRA weight geometry telemetry, surgical adapter knockouts, and checkpoint-level trajectory analysis.
+## What It's For
+
+- **RLVR & Post-Training Experiments:** Running modular, reproducible on-policy RL (GRPO-family) and supervised post-training baselines on base models with deterministic binary verifiers and locked configs.
+- **LoRA Dynamics & Interpretability:** Saving deterministic Step-0 adapters, milestone checkpoints, and rollouts to inspect how low-rank updates evolve over training—pairing batched `vLLM` evaluations (`pass@k`, failure-mode tagging) and rollout diffing with offline LoRA weight and trajectory analyses without re-running RL.
+- **Vast.ai Cloud GPU Workflow:** Driving the full lifecycle on ephemeral Vast.ai GPUs from a local laptop—searching offers, provisioning containers, bootstrapping environments, running detached `tmux` sweeps with stall detection & auto-resume, watching progress remotely, and auto-stopping idle instances.
+- **Zero-Loss Artifact Capture:** Streaming live metrics and sampled rollout tables to Weights & Biases while incrementally backing up checkpoints and compressed rollouts to a private Hugging Face Hub repo so nothing is lost when instances are stopped.
+
+## How the Stack Chains Together
+
+```mermaid
+flowchart LR
+    subgraph Local["Local Machine (CPU)"]
+        CLI["Typer CLI (rlvr) + Hydra/OmegaConf"]
+        Env["Pydantic EnvSettings (.env)"]
+        Ops["Vast.ai API + SSH + Watcher"]
+        CLI --> Env --> Ops
+    end
+
+    subgraph Vast["Vast.ai GPU Container (verl + vLLM)"]
+        Data["HF Datasets + PyArrow Parquet + Verifiers"]
+        Init["PEFT Step-0 LoRA Init"]
+        Train["verl + Ray + vLLM + PyTorch (RLVR / SFT)"]
+        Data --> Train
+        Init --> Train
+    end
+
+    subgraph Storage["Tracking & Artifact Backup"]
+        WB["Weights & Biases (Scalars + Rollout Tables)"]
+        HF["Hugging Face Hub (Checkpoints + Rollouts)"]
+    end
+
+    subgraph Analysis["Offline Eval & Interpretability"]
+        Eval["vLLM Batched Eval (pass@k + Failure Modes)"]
+        Interp["Rollout Diffs + LoRA Weight & Trajectory Analysis"]
+        Plots["NumPy + Pandas + Matplotlib"]
+        Eval --> Interp --> Plots
+    end
+
+    Ops -- "provision / bootstrap / tmux" --> Vast
+    Train -- "live telemetry" --> WB
+    Train -- "incremental sync" --> HF
+    HF -- "pull artifacts" --> Analysis
+    Vast -- "saved checkpoints & rollouts" --> Analysis
+```
+
+### Tech Stack
+
+| Layer | Technologies | Role |
+| :--- | :--- | :--- |
+| **CLI & Config** | `Typer`, `Hydra`, `OmegaConf`, `Pydantic`, `pydantic-settings` | Single `rlvr` CLI, composable YAML experiment configs, strict on-disk schemas, and validated `.env` loading |
+| **Cloud GPU Ops** | `Vast.ai` REST API, `SSH`, `tmux`, official `verl` + `vLLM` Docker images | Offer search, instance launch, remote bootstrap, detached sweeps, stall-watchdog auto-resume, and auto-stop |
+| **Data & Verifiers** | `Hugging Face datasets`, `PyArrow`, `math-verify`, `SymPy` | Deterministic Parquet dataset builders and programmatic `0/1` outcome verifiers |
+| **Post-Training** | `verl`, `Ray`, `vLLM`, `PyTorch`, `transformers`, `PEFT` | Distributed on-policy RLVR rollouts & updates plus supervised replay on BF16 LoRA adapters |
+| **Tracking & Sync** | `Weights & Biases`, `huggingface-hub` | Live metrics, sampled rollout tables, and incremental mid-run checkpoint/rollout backup |
+| **Eval & Interpretability** | `vLLM`, `safetensors`, `NumPy`, `Pandas`, `Matplotlib` | Batched checkpoint evaluation, rollout autopsies, LoRA weight diffing, and trajectory analysis |
+| **Dev & CI** | `uv`, `pytest`, `ruff`, `ty`, GitHub Actions | Fast CPU unit & tiny-model training tests (no local GPU needed), linting, formatting, and type checking |
+
+## Repository Layout
+
+```text
+configs/          # Hydra config groups (model/, algo/, task/, lora/, infra/, logging/, exp/)
+rlvr_analysis/
+  cli.py          # Unified `rlvr` Typer CLI (train, sweep, eval, autopsy, vast, watch, sync, ...)
+  ops.py          # Vast.ai lifecycle automation, SSH runners, and remote stall/cost watcher
+  config.py       # Pydantic EnvSettings, workspace path layout, and HF Hub sync
+  schemas.py      # Pydantic contracts for datasets, rollouts, telemetry, and eval summaries
+  data/           # Parquet builders, prompt templates, and deterministic verifiers
+  train/          # Step-0 LoRA init, Hydra-to-verl launcher, telemetry, and SFT replay
+  eval/           # Batched vLLM evaluation, pass@k sampling, and failure-mode tagging
+  autopsy/        # Offline rollout diffing and LoRA checkpoint trajectory analysis
+  plots/          # Figure generation scripts
+experiments/      # Per-study specs, declarative sweep manifests, runbooks, and notebooks
+scripts/          # Vast.ai bootstrap (`setup_vast.sh`) and thin shell wrappers
+tests/            # CPU test suite (config invariants, verifiers, IO, Vast ops, tiny-model train)
+```
 
 ## Quickstart
 
+### 1. Local Setup (CPU-only — dev, dry-runs & Vast.ai control)
+
+No local GPU is required to run tests, validate configs, inspect resolved `verl` commands, or manage Vast.ai instances:
+
 ```bash
-# 1. Local CPU verification & remote Vast.ai watcher (no local GPU required)
 uv sync --extra dev
 uv run rlvr --help
-uv run rlvr env
-make test
-make lint       # ruff check + ruff format --check + ty check
-uv run rlvr train --exp killswitch_kk --dry-run
-uv run rlvr watch --instance-id <id> --phase matrix --auto-stop-on-done
+uv run rlvr env                         # Inspect resolved .env settings (secrets masked)
 
-# 2. On Vast.ai 1x/2x H100-80GB (official verl + vLLM container)
-cp .env.example .env            # Fill credentials & CACHE_ROOT; inspect via `uv run rlvr env`
+make test                               # Fast CPU test suite
+make test-train-cpu                     # End-to-end LoRA init + SFT replay on a tiny CPU model
+make lint                               # ruff check + ruff format --check + ty check
+
+# Preview an exact resolved verl launch command without touching a GPU
+uv run rlvr train --dry-run
+
+# Provision, run, and monitor a Vast.ai GPU instance from your machine
+uv run rlvr vast --help
+uv run rlvr watch --instance-id <id> --auto-stop-on-done
+```
+
+### 2. Remote GPU Workflow (Vast.ai `verl` + `vLLM` container)
+
+```bash
+cp .env.example .env                    # Fill credentials & CACHE_ROOT; verify via `uv run rlvr env`
 cp EXPERIMENTS.md.example EXPERIMENTS.md
-make setup
-make step0-audit                # 10-min template audit -> inspect 30 rollouts
-make data TEMPLATE=<winner>
-make init-lora                  # Save deterministic Step-0 A_0 adapters (excl lm_head)
-make killswitch INFRA=h100_1gpu # 3-hour Kill Switch (< $8)
+
+make setup                              # Verify GPU/disk, install package, auth W&B + HF Hub
+make data                               # Build deterministic Parquet datasets
+make init-lora                          # Initialize & archive deterministic Step-0 LoRA adapters
+make train                              # Launch a single run (or use `uv run rlvr sweep` for multi-run manifests)
+
+# Offline evaluation & interpretability on saved checkpoints/rollouts
+make eval CKPT=<path-to-adapter>
+make autopsy
+make plots
 ```
 
 ## Environment Variables (`.env`)
@@ -49,7 +140,7 @@ All environment variables are loaded and validated automatically via `pydantic-s
 | `HF_BACKUP_REPO` | `None` | Private HF dataset repo (`user/repo`) for incremental checkpoint & rollout backup |
 | `HF_SYNC_ENABLED` | `1` | Auto-sync run artifacts to `HF_BACKUP_REPO` (`1`/`0` or `true`/`false`) |
 | `HF_SYNC_INTERVAL_MINUTES` | `5` | Minimum interval between mid-run incremental HF Hub checkpoint syncs |
-| `VAST_API_KEY` | `None` | Vast.ai API key for `rlvr watch` polling and optional sweep auto-stop |
+| `VAST_API_KEY` | `None` | Vast.ai API key for `rlvr vast`, `rlvr watch` polling, and optional sweep auto-stop |
 | `VAST_INSTANCE_ID` | `CONTAINER_ID` | Vast.ai instance ID (auto-populated from `CONTAINER_ID` inside Vast containers) |
 | `VAST_AUTO_STOP` | `0` | Stop Vast.ai instance (preserving disk) when `rlvr sweep` completes (`1`/`0`) |
 | `STALL_TIMEOUT_MINUTES` | `25` | Kill hung `verl`/Ray process group & auto-resume if `train.log` stalls > N min |
@@ -62,4 +153,4 @@ All environment variables are loaded and validated automatically via `pydantic-s
 | `PYTHONUNBUFFERED` | `1` | Unbuffered stdout streaming into `runs/<exp>/train.log` |
 | `LOG_LEVEL` | `INFO` | Console log level (`DEBUG` \| `INFO` \| `WARNING` \| `ERROR`) |
 
-See [experiments/post1_switch_vs_skill/prereg_spec.md](experiments/post1_switch_vs_skill/prereg_spec.md) for the locked Stage 0 Pre-Registration Spec and [AGENTS.md](AGENTS.md) for engineering invariants.
+See [AGENTS.md](AGENTS.md) for engineering invariants and development guidelines.
