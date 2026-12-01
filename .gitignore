@@ -1,6 +1,8 @@
-# Local secrets & live experiment scratchpad
+# Local secrets, scratchpad & private research docs
 .env
 EXPERIMENTS.md
+experiments/**/prereg_spec.md
+experiments/**/runbook.md
 
 # Runtime outputs, checkpoints, datasets & Hydra default dirs
 runs/

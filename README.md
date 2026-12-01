@@ -81,7 +81,7 @@ rlvr_analysis/
   eval/           # Batched vLLM evaluation, pass@k sampling, and failure-mode tagging
   autopsy/        # Offline rollout diffing and LoRA checkpoint trajectory analysis
   plots/          # Figure generation scripts
-experiments/      # Per-study specs, declarative sweep manifests, runbooks, and notebooks
+experiments/      # Declarative sweep manifests and exploratory notebooks
 scripts/          # Vast.ai bootstrap (`setup_vast.sh`) and thin shell wrappers
 tests/            # CPU test suite (config invariants, verifiers, IO, Vast ops, tiny-model train)
 ```
