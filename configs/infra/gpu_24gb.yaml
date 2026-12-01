@@ -9,3 +9,7 @@ param_offload: false
 optimizer_offload: false
 gradient_checkpointing: true
 resume_mode: disable
+dataloader_num_workers: 0
+rollout_agent_num_workers: 1
+reward_num_workers: 1
+ray_num_cpus: 4

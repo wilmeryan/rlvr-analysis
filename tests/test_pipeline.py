@@ -222,7 +222,8 @@ def test_hydra_exp_presets_and_verl_command_invariants(exp: str, tmp_path: Path)
     assert "actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-sum-norm" in cmd_str
     assert "actor_rollout_ref.actor.loss_scale_factor=2048" in cmd_str
     assert "actor_rollout_ref.actor.use_kl_loss=False" in cmd_str
-    assert "actor_rollout_ref.model.lora.merge=False" in cmd_str
+    assert "actor_rollout_ref.rollout.load_format=safetensors" in cmd_str
+    assert "actor_rollout_ref.model.lora.merge" not in cmd_str
     assert "actor_rollout_ref.rollout.calculate_log_probs=True" in cmd_str
     assert "lm_head" not in cmd_str
     assert "trainer.n_gpus_per_node=2" in cmd_str
@@ -339,7 +340,8 @@ def test_smoke_e2e_preset_and_cli_dry_run(tmp_path: Path) -> None:
     cmd_str = " ".join(cmd)
     assert "actor_rollout_ref.actor.loss_scale_factor=512" in cmd_str
     assert "algorithm.norm_adv_by_std_in_grpo=False" in cmd_str
-    assert "actor_rollout_ref.model.lora.merge=False" in cmd_str
+    assert "actor_rollout_ref.rollout.load_format=safetensors" in cmd_str
+    assert "actor_rollout_ref.model.lora.merge" not in cmd_str
 
     smoke_out = subprocess.check_output(
         [

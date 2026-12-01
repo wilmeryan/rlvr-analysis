@@ -80,6 +80,16 @@ _GZIP_COMPRESS_LEVEL = 6
 _HF_PUSH_MAX_ATTEMPTS = 4
 _HF_PUSH_BASE_BACKOFF_SEC = 5.0
 _RUNTIME_VERSION_PACKAGES: tuple[str, ...] = ("verl", "vllm")
+# Cap per-worker BLAS/OMP/Ray thread pools so Ray+vLLM+FSDP never hits container cgroup `pids.max`
+# limits (e.g., 1536 on Vast.ai hosts). Values are only applied via `setdefault` so callers can override.
+_CONTAINER_THREAD_ENV_DEFAULTS: dict[str, str] = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "RAY_num_server_call_thread": "1",
+    "RAY_worker_num_grpc_internal_threads": "1",
+}
 
 # Explicit allowlist of `cfg.algo` keys intentionally not forwarded to `verl` CLI overrides.
 # Enforced by `tests/test_invariants.py`: any new key under `configs/algo/dr_grpo.yaml` must
@@ -320,13 +330,14 @@ def build_verl_command(
         "data.filter_overlong_prompts": True,
         "data.truncation": "error",
         "data.seed": cfg.seed,
-        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False -> load_format=safetensors)
+        "data.dataloader_num_workers": int(cfg.infra.get("dataloader_num_workers", 2)),
+        # Model & LoRA (FSDP loads deterministic Step-0 A_0 offline adapter unmerged; load_format=safetensors
+        # is required for vLLM LoRA sync. Note: `model.lora.merge` is Megatron-only in verl and invalid in FSDP.)
         "actor_rollout_ref.model.path": effective_model_path,
         "actor_rollout_ref.model.lora_rank": cfg.lora.rank,
         "actor_rollout_ref.model.lora_alpha": cfg.lora.alpha,
         "actor_rollout_ref.model.target_modules": target_modules_str,
         "actor_rollout_ref.model.lora_adapter_path": cfg.lora.init_adapter_dir,
-        "actor_rollout_ref.model.lora.merge": cfg.lora.merge,
         "actor_rollout_ref.rollout.load_format": VERL_LORA_LOAD_FORMAT,
         "actor_rollout_ref.model.enable_gradient_checkpointing": cfg.infra.gradient_checkpointing,
         # Algorithm, optimizer & rollout sampling (`cfg.algo`)
@@ -343,9 +354,13 @@ def build_verl_command(
         "actor_rollout_ref.rollout.val_kwargs.temperature": cfg.eval.temperature,
         "actor_rollout_ref.rollout.val_kwargs.top_p": cfg.eval.top_p,
         "actor_rollout_ref.rollout.val_kwargs.n": cfg.eval.n_samples,
+        "actor_rollout_ref.rollout.agent.num_workers": int(
+            cfg.infra.get("rollout_agent_num_workers", 2)
+        ),
         # Custom binary 0/1 rule verifier
         "custom_reward_function.path": VERIFIER_FILE,
         "custom_reward_function.name": compute_score.__name__,
+        "reward.num_workers": int(cfg.infra.get("reward_num_workers", 2)),
         # Trainer, logging, checkpoints & rollout archiving
         "trainer.nnodes": cfg.infra.nnodes,
         "trainer.n_gpus_per_node": cfg.infra.n_gpus_per_node,
@@ -361,6 +376,9 @@ def build_verl_command(
         "trainer.project_name": wandb_project,
         "trainer.experiment_name": cfg.exp_name,
     }
+    ray_num_cpus = cfg.infra.get("ray_num_cpus")
+    if ray_num_cpus is not None:
+        verl_overrides["ray_kwargs.ray_init.num_cpus"] = int(ray_num_cpus)
     cmd = [
         sys.executable,
         "-m",
@@ -663,6 +681,8 @@ def main(cfg: DictConfig) -> None:
         env_updates[EnvVar.WANDB_RUN_ID.value] = wandb_run_id
 
     env = settings.build_subprocess_env(env_updates)
+    for key, val in _CONTAINER_THREAD_ENV_DEFAULTS.items():
+        env.setdefault(key, val)
     milestones = {int(s) for s in cfg.task.milestone_steps}
 
     stall_sec = (

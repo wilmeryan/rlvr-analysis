@@ -1089,6 +1089,7 @@ def vast_up(
         build_vast_create_payload,
         build_vast_search_query,
         create_vast_instance,
+        ensure_vast_ssh_key,
         search_vast_offers,
         wait_for_vast_ssh,
     )
@@ -1152,6 +1153,7 @@ def vast_up(
         typer.echo("Cancelled.")
         raise typer.Exit(code=0)
 
+    ensure_vast_ssh_key(api_key)
     instance_id = create_vast_instance(
         chosen_offer_id,
         api_key,
@@ -1164,13 +1166,16 @@ def vast_up(
     typer.echo(f"SSH ready: ssh -p {info.ssh_port} {info.ssh_target}")
 
     if bootstrap:
-        typer.echo("Bootstrapping remote workspace (git clone + .env upload + setup_vast.sh)...")
+        typer.echo(
+            "Bootstrapping remote workspace (git bundle sync + .env upload + setup_vast.sh)..."
+        )
         bootstrap_vast_instance(
             info,
             repo_url=repo_url,
             branch=branch,
             remote_dir=remote_dir,
             local_env_path=env_file if env_file.exists() else None,
+            sync_local=True,
         )
 
     typer.echo(
@@ -1224,6 +1229,13 @@ def vast_run(
     remote_dir: Annotated[
         str, typer.Option("--remote-dir", help="Remote repo directory")
     ] = DEFAULT_REMOTE_DIR,
+    sync_code: Annotated[
+        bool,
+        typer.Option(
+            "--sync-code",
+            help="Push local git HEAD via `git bundle` before starting (works for private repos)",
+        ),
+    ] = False,
     git_pull: Annotated[
         bool, typer.Option("--git-pull", help="Run `git pull --ff-only` remotely before starting")
     ] = False,
@@ -1255,6 +1267,7 @@ def vast_run(
         name=name,
         cmd=cmd,
         remote_dir=remote_dir,
+        sync_code=sync_code,
         git_pull=git_pull,
         local_env_path=env_file if sync_env else None,
         auto_stop=auto_stop,

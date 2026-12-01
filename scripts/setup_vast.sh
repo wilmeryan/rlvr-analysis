@@ -58,6 +58,14 @@ fi
 echo "=== Installing rlvr-analysis (editable) ==="
 python3 -m pip install --no-build-isolation -e ".[dev]"
 
+# Base `verlai/verl:vllm011.latest` containers bundle torch/vllm/peft/transformers without `verl` itself.
+# Install a vllm-0.11-compatible verl (--no-deps so we never overwrite container torch/vllm).
+VERL_PIP_SPEC="${VERL_PIP_SPEC:-verl==0.7.1}"
+if python3 -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('vllm') and not u.find_spec('verl')) else 1)" 2>/dev/null; then
+  echo "=== Installing ${VERL_PIP_SPEC} (--no-deps, preserving container vLLM/PyTorch) ==="
+  python3 -m pip install --no-deps "${VERL_PIP_SPEC}"
+fi
+
 echo "=== Verifying Core Runtime Imports ==="
 python3 - <<'PY'
 import importlib

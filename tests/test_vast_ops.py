@@ -174,12 +174,28 @@ def test_bootstrap_and_launch_remote_tmux_job_commands(
         remote_dir="/workspace/rlvr-analysis",
         local_env_path=env_file,
     )
-    assert any("git clone --branch main" in " ".join(c) for c in recorded_cmds)
+    assert any(c[:3] == ["git", "bundle", "create"] for c in recorded_cmds)
+    assert any(
+        c[0] == "scp" and "root@ssh9.vast.ai:/tmp/rlvr_analysis_sync.bundle" in c
+        for c in recorded_cmds
+    )
     assert any(
         c[0] == "scp" and "root@ssh9.vast.ai:/workspace/rlvr-analysis/.env" in c
         for c in recorded_cmds
     )
     assert any("bash scripts/setup_vast.sh" in " ".join(c) for c in recorded_cmds)
+
+    # Also supports remote git clone for public repos when sync_local=False
+    recorded_cmds.clear()
+    ops.bootstrap_vast_instance(
+        info,
+        repo_url="https://example.com/repo.git",
+        branch="main",
+        remote_dir="/workspace/rlvr-analysis",
+        local_env_path=None,
+        sync_local=False,
+    )
+    assert any("git clone --branch main" in " ".join(c) for c in recorded_cmds)
 
     recorded_cmds.clear()
     ops.launch_remote_tmux_job(
@@ -196,6 +212,33 @@ def test_bootstrap_and_launch_remote_tmux_job_commands(
     assert "make smoke-test" in launch_line
     assert "rlvr_analysis.cli sync --mode push" in launch_line
     assert "rlvr_analysis.cli vast stop" in launch_line
+
+
+def test_ensure_vast_ssh_key_registers_local_pubkey_when_account_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pub = tmp_path / "id_ed25519.pub"
+    pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST user@host\n", encoding="utf-8")
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        path: str,
+        api_key: str,
+        payload: dict[str, Any] | None = None,
+        timeout_sec: float = 15.0,
+    ) -> Any:
+        calls.append((method, path, payload))
+        if method == "GET":
+            return []
+        return {"success": True}
+
+    monkeypatch.setattr(ops, "_vast_api_request", fake_request)
+    assert ops.ensure_vast_ssh_key("k", pubkey_candidates=(pub,)) is True
+    assert calls == [
+        ("GET", "ssh/", None),
+        ("POST", "ssh/", {"ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST user@host"}),
+    ]
 
 
 def test_cli_vast_up_dry_run_and_price_cap_and_destroy_guard(

@@ -390,6 +390,32 @@ def destroy_vast_instance(instance_id: int, api_key: str) -> bool:
     return True
 
 
+def ensure_vast_ssh_key(
+    api_key: str,
+    *,
+    pubkey_candidates: tuple[Path, ...] = (
+        Path.home() / ".ssh" / "id_ed25519.pub",
+        Path.home() / ".ssh" / "id_rsa.pub",
+    ),
+) -> bool:
+    """Ensure the Vast.ai account has at least one SSH public key registered before renting."""
+    existing = _vast_api_request("GET", "ssh/", api_key=api_key)
+    if isinstance(existing, list) and existing:
+        return True
+    if isinstance(existing, dict) and existing.get("keys"):
+        return True
+
+    for candidate in pubkey_candidates:
+        if candidate.exists():
+            pubkey = candidate.read_text(encoding=TEXT_ENCODING).strip()
+            if pubkey:
+                _vast_api_request("POST", "ssh/", api_key=api_key, payload={"ssh_key": pubkey})
+                logger.info("Registered local SSH public key %s on Vast.ai account.", candidate)
+                return True
+    logger.warning("No SSH public key registered on Vast.ai and no local ~/.ssh/id_*.pub found.")
+    return False
+
+
 _ENV_VAST_ID_RE = re.compile(r"^\s*VAST_INSTANCE_ID\s*=")
 _ENV_CACHE_ROOT_SET_RE = re.compile(r"^\s*CACHE_ROOT\s*=\s*\S+")
 _ENV_CACHE_ROOT_COMMENT_RE = re.compile(r"^\s*#?\s*CACHE_ROOT\s*=")
@@ -528,6 +554,50 @@ def upload_remote_env(
         tmp_path.unlink(missing_ok=True)
 
 
+def sync_local_repo_to_vast(
+    info: VastInstanceInfo,
+    *,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+    ref: str = "HEAD",
+) -> None:
+    """Push the local git repo to Vast.ai via `git bundle` over `scp` (works for private repos)."""
+    target, port = _require_ssh_endpoint(info)
+    parent_dir = str(Path(remote_dir).parent)
+    q_dir = shlex.quote(remote_dir)
+    q_parent = shlex.quote(parent_dir)
+    remote_bundle = "/tmp/rlvr_analysis_sync.bundle"
+    q_bundle = shlex.quote(remote_bundle)
+
+    with tempfile.TemporaryDirectory(prefix="rlvr_bundle_") as tmp_dir:
+        bundle_path = Path(tmp_dir) / "repo.bundle"
+        subprocess.run(["git", "bundle", "create", str(bundle_path), ref], check=True)
+        subprocess.run(
+            [
+                "scp",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-P",
+                str(port),
+                str(bundle_path),
+                f"{target}:{remote_bundle}",
+            ],
+            check=True,
+        )
+
+    unpack = (
+        f"set -euo pipefail; mkdir -p {q_parent}; "
+        f"if [ -d {q_dir}/.git ]; then "
+        f"cd {q_dir} && git fetch {q_bundle} HEAD && git checkout --detach FETCH_HEAD; "
+        f"else git clone {q_bundle} {q_dir}; fi; "
+        f"rm -f {q_bundle}"
+    )
+    subprocess.run([*_ssh_base_args(info), unpack], check=True)
+
+
 def bootstrap_vast_instance(
     info: VastInstanceInfo,
     *,
@@ -535,21 +605,24 @@ def bootstrap_vast_instance(
     branch: str = VAST_DEFAULT_BRANCH,
     remote_dir: str = DEFAULT_REMOTE_DIR,
     local_env_path: Path | None = None,
+    sync_local: bool = True,
 ) -> None:
-    """Clone/update repo on Vast.ai, upload `.env` (if provided), and run `scripts/setup_vast.sh`."""
-    parent_dir = str(Path(remote_dir).parent)
+    """Sync repo to Vast.ai (via local `git bundle` or `git clone`), upload `.env`, and run `setup_vast.sh`."""
     q_dir = shlex.quote(remote_dir)
-    q_parent = shlex.quote(parent_dir)
-    q_repo = shlex.quote(repo_url)
-    q_branch = shlex.quote(branch)
-
-    clone_or_update = (
-        f"set -euo pipefail; mkdir -p {q_parent}; "
-        f"if [ -d {q_dir}/.git ]; then "
-        f"cd {q_dir} && git fetch origin && git checkout {q_branch} && git pull --ff-only origin {q_branch}; "
-        f"else git clone --branch {q_branch} {q_repo} {q_dir}; fi"
-    )
-    subprocess.run([*_ssh_base_args(info), clone_or_update], check=True)
+    if sync_local:
+        sync_local_repo_to_vast(info, remote_dir=remote_dir)
+    else:
+        parent_dir = str(Path(remote_dir).parent)
+        q_parent = shlex.quote(parent_dir)
+        q_repo = shlex.quote(repo_url)
+        q_branch = shlex.quote(branch)
+        clone_or_update = (
+            f"set -euo pipefail; mkdir -p {q_parent}; "
+            f"if [ -d {q_dir}/.git ]; then "
+            f"cd {q_dir} && git fetch origin && git checkout {q_branch} && git pull --ff-only origin {q_branch}; "
+            f"else git clone --branch {q_branch} {q_repo} {q_dir}; fi"
+        )
+        subprocess.run([*_ssh_base_args(info), clone_or_update], check=True)
 
     if local_env_path is not None and local_env_path.exists():
         upload_remote_env(info, local_env_path=local_env_path, remote_dir=remote_dir)
@@ -576,16 +649,19 @@ def launch_remote_tmux_job(
     name: str,
     cmd: str,
     remote_dir: str = DEFAULT_REMOTE_DIR,
+    sync_code: bool = False,
     git_pull: bool = False,
     local_env_path: Path | None = None,
     auto_stop: bool = False,
 ) -> None:
     """Start `cmd` inside a detached remote `tmux` session on Vast.ai via `rlvr tmux`."""
+    if sync_code:
+        sync_local_repo_to_vast(info, remote_dir=remote_dir)
     if local_env_path is not None and local_env_path.exists():
         upload_remote_env(info, local_env_path=local_env_path, remote_dir=remote_dir)
 
     q_dir = shlex.quote(remote_dir)
-    if git_pull:
+    if git_pull and not sync_code:
         subprocess.run(
             [*_ssh_base_args(info), f"cd {q_dir} && git pull --ff-only"],
             check=True,
