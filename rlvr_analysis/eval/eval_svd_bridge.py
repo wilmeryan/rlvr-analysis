@@ -54,10 +54,15 @@ from rlvr_analysis.constants import (
     TaskName,
     is_pass,
 )
-from rlvr_analysis.data.templates import stop_strings_for_template
+from rlvr_analysis.data.templates import stop_policy_for_template
 from rlvr_analysis.data.verifiers import verify_completion
 from rlvr_analysis.eval.eval_checkpoint import eval_adapter_tag
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
+from rlvr_analysis.eval.sampling import (
+    assert_no_mid_sequence_stop_tokens,
+    build_sampling_params,
+    resolve_stop_token_ids,
+)
 from rlvr_analysis.eval.step0_audit import pass_at_k
 from rlvr_analysis.io_utils import dumps_pretty, read_json, write_json, write_jsonl
 from rlvr_analysis.schemas import (
@@ -548,7 +553,7 @@ def evaluate_bridge_results(
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     EnvSettings().apply_runtime_env(create_cache_dirs=True)
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
     from vllm.lora.request import LoRARequest
 
     ws = WorkspacePaths.from_config(cfg)
@@ -617,27 +622,21 @@ def main(cfg: DictConfig) -> None:
     variant_seeds = bridge_variant_seeds(sampling_seed)
     null_sampling_seed = variant_seeds[SVD_BRIDGE_NULL_VARIANT]
 
-    stop_strs, include_stop = stop_strings_for_template(tpl)
-
-    def _sampling_params(seed: int) -> Any:
-        return SamplingParams(
-            n=n_samples,
-            temperature=sampling_temp,
-            top_p=sampling_top_p,
-            max_tokens=max_resp_tokens,
-            stop=stop_strs,
-            include_stop_str_in_output=include_stop,
-            seed=seed,
-        )
-
     rollouts_by_variant: dict[str, list[EvalRolloutRecord]] = {}
     resolved_mid_band: tuple[int, int] = (10, 26)
 
-    def _grade_outputs(outputs: list[Any]) -> list[EvalRolloutRecord]:
+    def _grade_outputs(
+        outputs: list[Any], stop_token_ids: list[int], variant_name: str
+    ) -> list[EvalRolloutRecord]:
         records: list[EvalRolloutRecord] = []
         for row, out in zip(dataset, outputs, strict=True):
             info = row.extra_info
             for s_idx, cand in enumerate(out.outputs):
+                assert_no_mid_sequence_stop_tokens(
+                    cand.token_ids,
+                    stop_token_ids,
+                    context=f"{task}/{variant_name}/{info.prompt_id}/sample={s_idx}",
+                )
                 res = verify_completion(task.value, cand.text, row.reward_model.ground_truth)
                 tok_len = len(cand.token_ids)
                 stop_reason = str(cand.finish_reason)
@@ -689,6 +688,20 @@ def main(cfg: DictConfig) -> None:
             gpu_memory_utilization=_VLLM_GPU_MEMORY_UTILIZATION,
             max_model_len=int(cfg.model.max_prompt_tokens) + max_resp_tokens,
         )
+        tokenizer = llm.get_tokenizer()
+        stop_token_ids = resolve_stop_token_ids(tokenizer, stop_policy_for_template(tpl))
+
+        def _sampling_params(seed: int) -> Any:
+            return build_sampling_params(
+                tokenizer,
+                tpl,
+                n=n_samples,
+                temperature=sampling_temp,
+                top_p=sampling_top_p,
+                max_tokens=max_resp_tokens,
+                seed=seed,
+                stop_token_ids=stop_token_ids,
+            )
 
         full_lora_req: Any = None
         for lora_id, var in enumerate(_ALL_VARIANTS, start=1):
@@ -705,7 +718,7 @@ def main(cfg: DictConfig) -> None:
             outputs = llm.generate(
                 prompts, _sampling_params(variant_seeds[var.value]), lora_request=lora_req
             )
-            rollouts_by_variant[var.value] = _grade_outputs(outputs)
+            rollouts_by_variant[var.value] = _grade_outputs(outputs, stop_token_ids, var.value)
 
         # Null control: fresh independent draw of `full` (same loaded LoRA, distinct seed)
         # to measure regression-to-the-mean on `trap_0of8` and baseline `max(full, full_null)`.
@@ -719,7 +732,9 @@ def main(cfg: DictConfig) -> None:
         null_outputs = llm.generate(
             prompts, _sampling_params(null_sampling_seed), lora_request=full_lora_req
         )
-        rollouts_by_variant[SVD_BRIDGE_NULL_VARIANT] = _grade_outputs(null_outputs)
+        rollouts_by_variant[SVD_BRIDGE_NULL_VARIANT] = _grade_outputs(
+            null_outputs, stop_token_ids, SVD_BRIDGE_NULL_VARIANT
+        )
 
     summary, unlocked_md = evaluate_bridge_results(
         dataset,

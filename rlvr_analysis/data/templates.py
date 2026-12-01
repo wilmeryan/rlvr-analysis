@@ -1,4 +1,4 @@
-"""Prompt templates and stop-string specs for Base-model RLVR training and evaluation."""
+"""Prompt templates and stop policies for Base-model RLVR training and evaluation."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from rlvr_analysis.constants import (
     PromptTemplate,
     TaskName,
 )
-from rlvr_analysis.schemas import ChatMessage
+from rlvr_analysis.schemas import ChatMessage, StopPolicy
 
 VALID_TEMPLATES: tuple[PromptTemplate, ...] = tuple(PromptTemplate)
 
@@ -139,11 +139,27 @@ def build_prompt_messages(
     ]
 
 
-def stop_strings_for_template(template: PromptTemplate | str) -> tuple[list[str], bool]:
-    """Return `(stop_strings, include_stop_str_in_output)` for Base-model vLLM generation."""
-    tpl = PromptTemplate(template)
-    if tpl is PromptTemplate.QWEN_MATH:
-        return [IM_END_TOKEN, ENDOFTEXT_TOKEN, IM_START_TOKEN], False
-    if tpl is PromptTemplate.R1_THINK:
-        return [ANSWER_CLOSE_TAG, IM_END_TOKEN, ENDOFTEXT_TOKEN], True
-    return [ENDOFTEXT_TOKEN, IM_END_TOKEN, NO_TEMPLATE_QUESTION_STOP], False
+# Single source of truth for generation termination across training (`prepare_verl_model_dir`)
+# and offline vLLM eval (`rlvr_analysis.eval.sampling`).
+# - `qwen_math` has exact train/eval parity: both stop on the same 3 EOS token IDs and no text stops.
+# - `r1_think` and `no_template` add literal text stops in offline vLLM eval (`</answer>` and
+#   `\nQuestion:`), whereas `verl` training stops on `stop_tokens` (EOS token IDs) only.
+_STOP_POLICIES: dict[PromptTemplate, StopPolicy] = {
+    PromptTemplate.QWEN_MATH: StopPolicy(
+        stop_tokens=(ENDOFTEXT_TOKEN, IM_END_TOKEN, IM_START_TOKEN),
+    ),
+    PromptTemplate.R1_THINK: StopPolicy(
+        stop_tokens=(ENDOFTEXT_TOKEN, IM_END_TOKEN),
+        text_stops=(ANSWER_CLOSE_TAG,),
+        include_text_stop_in_output=True,
+    ),
+    PromptTemplate.NO_TEMPLATE: StopPolicy(
+        stop_tokens=(ENDOFTEXT_TOKEN, IM_END_TOKEN),
+        text_stops=(NO_TEMPLATE_QUESTION_STOP,),
+    ),
+}
+
+
+def stop_policy_for_template(template: PromptTemplate | str) -> StopPolicy:
+    """Return the separated special-token / text-stop policy for `template`."""
+    return _STOP_POLICIES[PromptTemplate(template)]

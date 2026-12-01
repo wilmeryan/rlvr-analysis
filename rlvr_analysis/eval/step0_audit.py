@@ -33,9 +33,14 @@ from rlvr_analysis.constants import (
     TaskName,
     kk_difficulty_label,
 )
-from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt, stop_strings_for_template
+from rlvr_analysis.data.templates import VALID_TEMPLATES, render_prompt, stop_policy_for_template
 from rlvr_analysis.data.verifiers import verify_completion
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
+from rlvr_analysis.eval.sampling import (
+    assert_no_mid_sequence_stop_tokens,
+    build_sampling_params,
+    resolve_stop_token_ids,
+)
 from rlvr_analysis.io_utils import write_json
 from rlvr_analysis.schemas import (
     AuditRollout,
@@ -137,7 +142,7 @@ def _load_eval_questions(task: TaskName, ws: WorkspacePaths) -> list[EvalQuestio
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     EnvSettings().apply_runtime_env(create_cache_dirs=True)
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
 
     ws = WorkspacePaths.from_config(cfg)
     ws.step0_audit_dir.mkdir(parents=True, exist_ok=True)
@@ -149,6 +154,7 @@ def main(cfg: DictConfig) -> None:
         gpu_memory_utilization=_VLLM_GPU_MEMORY_UTILIZATION,
         max_model_len=int(cfg.model.max_prompt_tokens) + max_resp_tokens,
     )
+    tokenizer = llm.get_tokenizer()
 
     summary_rows: list[AuditVariantSummary] = []
     manual_md = [f"# Gate 1 Manual Verifier Audit ({_MANUAL_CHECK_ROLLOUTS} Rollouts / Task)\n"]
@@ -165,22 +171,24 @@ def main(cfg: DictConfig) -> None:
         best_rollouts: list[AuditRollout] = []
 
         for template, one_shot in variants:
-            stop_strs, include_stop = stop_strings_for_template(template)
-            sp_p1 = SamplingParams(
+            stop_token_ids = resolve_stop_token_ids(tokenizer, stop_policy_for_template(template))
+            sp_p1 = build_sampling_params(
+                tokenizer,
+                template,
                 n=1,
                 temperature=0.6,
                 top_p=0.95,
                 max_tokens=max_resp_tokens,
-                stop=stop_strs,
-                include_stop_str_in_output=include_stop,
+                stop_token_ids=stop_token_ids,
             )
-            sp_pk = SamplingParams(
+            sp_pk = build_sampling_params(
+                tokenizer,
+                template,
                 n=_PASS_K,
                 temperature=1.0,
                 top_p=1.0,
                 max_tokens=max_resp_tokens,
-                stop=stop_strs,
-                include_stop_str_in_output=include_stop,
+                stop_token_ids=stop_token_ids,
             )
             prompts = [
                 render_prompt(it.question, task=task, template=template, use_one_shot_n2=one_shot)
@@ -198,12 +206,21 @@ def main(cfg: DictConfig) -> None:
             logged: list[AuditRollout] = []
             for item, o1, o_k in zip(items, out_p1, out_pk, strict=True):
                 cand1 = o1.outputs[0]
-                res1 = verify_completion(task.value, cand1.text, item.ground_truth)
-                n_correct = sum(
-                    1
-                    for cand in o_k.outputs
-                    if verify_completion(task.value, cand.text, item.ground_truth).passed
+                assert_no_mid_sequence_stop_tokens(
+                    cand1.token_ids,
+                    stop_token_ids,
+                    context=f"{task}/{template}/{item.prompt_id}/p1",
                 )
+                res1 = verify_completion(task.value, cand1.text, item.ground_truth)
+                n_correct = 0
+                for s_idx, cand in enumerate(o_k.outputs):
+                    assert_no_mid_sequence_stop_tokens(
+                        cand.token_ids,
+                        stop_token_ids,
+                        context=f"{task}/{template}/{item.prompt_id}/pk[{s_idx}]",
+                    )
+                    if verify_completion(task.value, cand.text, item.ground_truth).passed:
+                        n_correct += 1
                 pk_val = pass_at_k(len(o_k.outputs), n_correct, _PASS_K)
                 tok_len = len(cand1.token_ids)
                 bucket_p1[item.difficulty].append(res1.score)

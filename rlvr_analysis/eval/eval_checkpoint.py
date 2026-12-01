@@ -30,9 +30,14 @@ from rlvr_analysis.constants import (
     PromptTemplate,
     TaskName,
 )
-from rlvr_analysis.data.templates import stop_strings_for_template
+from rlvr_analysis.data.templates import stop_policy_for_template
 from rlvr_analysis.data.verifiers import verify_completion
 from rlvr_analysis.eval.failure_modes import tag_failure_mode
+from rlvr_analysis.eval.sampling import (
+    assert_no_mid_sequence_stop_tokens,
+    build_sampling_params,
+    resolve_stop_token_ids,
+)
 from rlvr_analysis.eval.step0_audit import pass_at_k
 from rlvr_analysis.io_utils import dumps_pretty, write_json, write_jsonl
 from rlvr_analysis.schemas import (
@@ -90,7 +95,7 @@ def compute_pass_at_k_curve(
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     EnvSettings().apply_runtime_env(create_cache_dirs=True)
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
     from vllm.lora.request import LoRARequest
 
     ws = WorkspacePaths.from_config(cfg)
@@ -147,16 +152,18 @@ def main(cfg: DictConfig) -> None:
 
         n_samples = int(cfg.eval.n_samples)
         k = min(int(cfg.eval.pass_k), n_samples) if n_samples > 1 else 1
-        stop_strs, include_stop = stop_strings_for_template(tpl)
-        sp = SamplingParams(
+        tokenizer = llm.get_tokenizer()
+        stop_token_ids = resolve_stop_token_ids(tokenizer, stop_policy_for_template(tpl))
+        sp = build_sampling_params(
+            tokenizer,
+            tpl,
             n=n_samples,
             temperature=float(
                 cfg.eval.pass_k_temperature if n_samples > 1 else cfg.eval.temperature
             ),
             top_p=1.0 if n_samples > 1 else float(cfg.eval.top_p),
             max_tokens=max_resp_tokens,
-            stop=stop_strs,
-            include_stop_str_in_output=include_stop,
+            stop_token_ids=stop_token_ids,
         )
 
         outputs = llm.generate(prompts, sp, lora_request=lora_req)
@@ -191,6 +198,11 @@ def main(cfg: DictConfig) -> None:
         prompt_tok_ids = list(getattr(out, "prompt_token_ids", []) or [])
 
         for s_idx, cand in enumerate(out.outputs):
+            assert_no_mid_sequence_stop_tokens(
+                cand.token_ids,
+                stop_token_ids,
+                context=f"{task}/{info.prompt_id}/sample={s_idx}",
+            )
             res = verify_completion(task.value, cand.text, row.reward_model.ground_truth)
             tok_len = len(cand.token_ids)
             stop_reason = str(cand.finish_reason)

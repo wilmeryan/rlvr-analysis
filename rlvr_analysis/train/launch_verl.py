@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import importlib.metadata
 import os
 import secrets
 import shlex
@@ -32,11 +33,9 @@ from rlvr_analysis.constants import (
     CONFIGS_DIR,
     DONE_MARKER_TEXT,
     DR_GRPO_LOSS_AGG_MODE,
-    ENDOFTEXT_TOKEN,
     GENERATION_CONFIG_FILENAME,
     GRPO_ADV_ESTIMATOR,
     HYDRA_CONFIG_NAME,
-    IM_END_TOKEN,
     JSONL_GZ_SUFFIX,
     MASKED_SECRET,
     MODEL_CONFIG_FILENAME,
@@ -47,6 +46,7 @@ from rlvr_analysis.constants import (
     TOKENIZER_CONFIG_FILENAME,
     UNTRACKED_GIT_SHA,
     VERIFIER_FILE,
+    VERL_LORA_LOAD_FORMAT,
     VERL_RESUME_MODE_AUTO,
     VERL_ROLLOUT_ENGINE,
     VERL_TRAINER_MODULE,
@@ -56,6 +56,7 @@ from rlvr_analysis.constants import (
     PromptTemplate,
     SyncMode,
 )
+from rlvr_analysis.data.templates import stop_policy_for_template
 from rlvr_analysis.data.verifiers import compute_score
 from rlvr_analysis.io_utils import list_rollout_files, read_json_or_empty, write_json
 from rlvr_analysis.train.init_lora import validate_lora_targets
@@ -78,6 +79,31 @@ _VERL_LOGGERS_CONSOLE_WANDB = "['console','wandb']"
 _GZIP_COMPRESS_LEVEL = 6
 _HF_PUSH_MAX_ATTEMPTS = 4
 _HF_PUSH_BASE_BACKOFF_SEC = 5.0
+_RUNTIME_VERSION_PACKAGES: tuple[str, ...] = ("verl", "vllm")
+
+# Explicit allowlist of `cfg.algo` keys intentionally not forwarded to `verl` CLI overrides.
+# Enforced by `tests/test_invariants.py`: any new key under `configs/algo/dr_grpo.yaml` must
+# either be consumed by `_build_algo_verl_overrides` or documented here.
+UNFORWARDED_ALGO_KEYS: dict[str, str] = {
+    "name": "Internal Hydra preset selector (validated by assert_dr_grpo_invariants).",
+    "lr_scheduler": (
+        "verl defaults to constant + lr_warmup_steps; verl's optimizer config does not accept "
+        "HuggingFace's 'constant_with_warmup' string."
+    ),
+}
+
+
+def collect_runtime_versions(
+    packages: tuple[str, ...] = _RUNTIME_VERSION_PACKAGES,
+) -> dict[str, str | None]:
+    """Return installed distribution versions for key GPU runtime packages (`None` if absent)."""
+    versions: dict[str, str | None] = {}
+    for pkg in packages:
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            versions[pkg] = None
+    return versions
 
 
 def push_hf_with_retries(
@@ -168,9 +194,18 @@ def prepare_verl_model_dir(
     gen_src = src_dir / GENERATION_CONFIG_FILENAME
     gen_cfg = read_json_or_empty(gen_src)
 
+    policy = stop_policy_for_template(tpl)
     decoder = tok_cfg.get(_ADDED_TOKENS_DECODER_KEY, {})
-    im_end_id = _find_special_id(decoder, IM_END_TOKEN)
-    eot_id = _find_special_id(decoder, ENDOFTEXT_TOKEN)
+    policy_ids: list[int] = []
+    for token in policy.stop_tokens:
+        tid = _find_special_id(decoder, token)
+        if tid is None:
+            raise ValueError(
+                f"Policy stop token {token!r} for template '{tpl}' not found in "
+                f"{src_dir / TOKENIZER_CONFIG_FILENAME} ({_ADDED_TOKENS_DECODER_KEY})."
+            )
+        policy_ids.append(tid)
+
     raw_existing = gen_cfg.get(_EOS_TOKEN_ID_KEY, model_cfg.get(_EOS_TOKEN_ID_KEY))
     existing_ids: list[int] = []
     if isinstance(raw_existing, int):
@@ -179,8 +214,8 @@ def prepare_verl_model_dir(
         existing_ids.extend(int(x) for x in raw_existing if isinstance(x, int))
 
     eos_ids: list[int] = []
-    for tid in [*existing_ids, eot_id, im_end_id]:
-        if tid is not None and tid not in eos_ids:
+    for tid in [*existing_ids, *policy_ids]:
+        if tid not in eos_ids:
             eos_ids.append(tid)
     if eos_ids:
         gen_cfg[_EOS_TOKEN_ID_KEY] = eos_ids if len(eos_ids) > 1 else eos_ids[0]
@@ -226,6 +261,37 @@ def get_or_create_wandb_id(run_dir: Path | RunPaths) -> str:
     return run_id
 
 
+def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
+    """Map `cfg.algo` fields to exact `verl` CLI overrides (checked for completeness in CI)."""
+    prompts_per_step = int(algo_cfg.prompts_per_step)
+    betas_str = f"[{float(algo_cfg.adam_beta1)},{float(algo_cfg.adam_beta2)}]"
+    return {
+        "data.train_batch_size": prompts_per_step,
+        # Unbiased Dr. GRPO objective (beta = 0.0 in both loss and reward)
+        "algorithm.adv_estimator": algo_cfg.adv_estimator,
+        "algorithm.norm_adv_by_std_in_grpo": algo_cfg.norm_adv_by_std_in_grpo,
+        "algorithm.use_kl_in_reward": False,
+        "actor_rollout_ref.actor.loss_agg_mode": algo_cfg.loss_agg_mode,
+        "actor_rollout_ref.actor.loss_scale_factor": algo_cfg.loss_scale_factor,
+        "actor_rollout_ref.actor.use_kl_loss": algo_cfg.use_kl_loss,
+        "actor_rollout_ref.actor.kl_loss_coef": algo_cfg.kl_loss_coef,
+        "actor_rollout_ref.actor.ppo_epochs": algo_cfg.ppo_epochs,
+        "actor_rollout_ref.actor.clip_ratio": algo_cfg.clip_ratio,
+        "actor_rollout_ref.actor.ppo_mini_batch_size": prompts_per_step,
+        # Optimizer
+        "actor_rollout_ref.actor.optim.lr": algo_cfg.lr,
+        "actor_rollout_ref.actor.optim.betas": betas_str,
+        "actor_rollout_ref.actor.optim.lr_warmup_steps": algo_cfg.warmup_steps,
+        "actor_rollout_ref.actor.optim.weight_decay": algo_cfg.weight_decay,
+        "actor_rollout_ref.actor.grad_clip": algo_cfg.grad_clip,
+        # Rollout sampling & sampler-learner KL telemetry
+        "actor_rollout_ref.rollout.n": algo_cfg.group_size,
+        "actor_rollout_ref.rollout.temperature": algo_cfg.temperature,
+        "actor_rollout_ref.rollout.top_p": algo_cfg.top_p,
+        "actor_rollout_ref.rollout.calculate_log_probs": algo_cfg.calculate_log_probs,
+    }
+
+
 def build_verl_command(
     cfg: DictConfig,
     run_dir: Path | RunPaths,
@@ -241,7 +307,6 @@ def build_verl_command(
         str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
     )
 
-    prompts_per_step = int(cfg.algo.prompts_per_step)
     target_modules_str = "[" + ",".join(str(m) for m in cfg.lora.target_modules) + "]"
     use_wandb = bool(cfg.logging.use_wandb)
     wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
@@ -250,44 +315,27 @@ def build_verl_command(
         # Data
         "data.train_files": cfg.task.train_file,
         "data.val_files": cfg.task.val_file,
-        "data.train_batch_size": prompts_per_step,
         "data.max_prompt_length": cfg.model.max_prompt_tokens,
         "data.max_response_length": cfg.model.max_response_tokens,
         "data.filter_overlong_prompts": True,
         "data.truncation": "error",
         "data.seed": cfg.seed,
-        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False)
+        # Model & LoRA (load deterministic Step-0 A_0 offline adapter, merge=False -> load_format=safetensors)
         "actor_rollout_ref.model.path": effective_model_path,
         "actor_rollout_ref.model.lora_rank": cfg.lora.rank,
         "actor_rollout_ref.model.lora_alpha": cfg.lora.alpha,
         "actor_rollout_ref.model.target_modules": target_modules_str,
         "actor_rollout_ref.model.lora_adapter_path": cfg.lora.init_adapter_dir,
         "actor_rollout_ref.model.lora.merge": cfg.lora.merge,
+        "actor_rollout_ref.rollout.load_format": VERL_LORA_LOAD_FORMAT,
         "actor_rollout_ref.model.enable_gradient_checkpointing": cfg.infra.gradient_checkpointing,
-        # Unbiased Dr. GRPO objective
-        "algorithm.adv_estimator": cfg.algo.adv_estimator,
-        "algorithm.norm_adv_by_std_in_grpo": cfg.algo.norm_adv_by_std_in_grpo,
-        "actor_rollout_ref.actor.loss_agg_mode": cfg.algo.loss_agg_mode,
-        "actor_rollout_ref.actor.loss_scale_factor": cfg.algo.loss_scale_factor,
-        "actor_rollout_ref.actor.use_kl_loss": cfg.algo.use_kl_loss,
-        "actor_rollout_ref.actor.kl_loss_coef": cfg.algo.kl_loss_coef,
-        "actor_rollout_ref.actor.ppo_epochs": cfg.algo.ppo_epochs,
-        "actor_rollout_ref.actor.clip_ratio": cfg.algo.clip_ratio,
-        "actor_rollout_ref.actor.ppo_mini_batch_size": prompts_per_step,
+        # Algorithm, optimizer & rollout sampling (`cfg.algo`)
+        **_build_algo_verl_overrides(cfg.algo),
+        # Infra micro-batching, offloading & vLLM engine
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": cfg.infra.ppo_micro_batch_size_per_gpu,
-        # Optimizer
-        "actor_rollout_ref.actor.optim.lr": cfg.algo.lr,
-        "actor_rollout_ref.actor.optim.lr_warmup_steps": cfg.algo.warmup_steps,
-        "actor_rollout_ref.actor.optim.weight_decay": cfg.algo.weight_decay,
-        "actor_rollout_ref.actor.grad_clip": cfg.algo.grad_clip,
         "actor_rollout_ref.actor.fsdp_config.param_offload": cfg.infra.param_offload,
         "actor_rollout_ref.actor.fsdp_config.optimizer_offload": cfg.infra.optimizer_offload,
-        # vLLM rollout engine + sampler-learner KL telemetry
         "actor_rollout_ref.rollout.name": VERL_ROLLOUT_ENGINE,
-        "actor_rollout_ref.rollout.n": cfg.algo.group_size,
-        "actor_rollout_ref.rollout.temperature": cfg.algo.temperature,
-        "actor_rollout_ref.rollout.top_p": cfg.algo.top_p,
-        "actor_rollout_ref.rollout.calculate_log_probs": cfg.algo.calculate_log_probs,
         "actor_rollout_ref.rollout.tensor_model_parallel_size": cfg.infra.tensor_model_parallel_size,
         "actor_rollout_ref.rollout.gpu_memory_utilization": cfg.infra.vllm_gpu_memory_utilization,
         "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": cfg.infra.log_prob_micro_batch_size_per_gpu,
@@ -599,6 +647,7 @@ def main(cfg: DictConfig) -> None:
     except Exception:
         git_sha = UNTRACKED_GIT_SHA
     paths.git_commit_file.write_text(git_sha + "\n", encoding=TEXT_ENCODING)
+    write_json(paths.runtime_versions_file, collect_runtime_versions())
 
     init_adapter = Path(str(cfg.lora.init_adapter_dir))
     if not AdapterPaths(root=init_adapter).has_weights():

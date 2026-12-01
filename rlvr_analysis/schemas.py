@@ -16,11 +16,12 @@ from typing import Annotated, Any
 
 import numpy as np
 import pandas as pd
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from rlvr_analysis.constants import (
     NO_PERTURBATION,
     REWARD_STYLE_RULE,
+    SPECIAL_STOP_TOKENS,
     TEXT_ENCODING,
     UNKNOWN_LABEL,
     ChatRole,
@@ -58,8 +59,44 @@ class SparseRecord(Record):
 
 
 # ---------------------------------------------------------------------------
-# Verifiers & Puzzles
+# Prompt Stop Policies, Verifiers & Puzzles
 # ---------------------------------------------------------------------------
+class StopPolicy(Record):
+    """Per-template stop policy separating special stop tokens (matched by ID) from text stops.
+
+    Special tokens are stripped by vLLM when `skip_special_tokens=True` before string-stop
+    matching, so they must never be passed via `SamplingParams(stop=...)`.
+    """
+
+    stop_tokens: tuple[str, ...]
+    text_stops: tuple[str, ...] = ()
+    include_text_stop_in_output: bool = False
+
+    @model_validator(mode="after")
+    def _validate_stop_separation(self) -> StopPolicy:
+        if not self.stop_tokens:
+            raise ValueError("StopPolicy must specify at least one special stop token.")
+        if len(set(self.stop_tokens)) != len(self.stop_tokens):
+            raise ValueError(f"Duplicate stop_tokens in StopPolicy: {self.stop_tokens}")
+        unknown_tokens = [t for t in self.stop_tokens if t not in SPECIAL_STOP_TOKENS]
+        if unknown_tokens:
+            raise ValueError(
+                f"stop_tokens must be registered special tokens in SPECIAL_STOP_TOKENS; "
+                f"got {unknown_tokens}"
+            )
+        if len(set(self.text_stops)) != len(self.text_stops):
+            raise ValueError(f"Duplicate text_stops in StopPolicy: {self.text_stops}")
+        leaked_specials = [s for s in self.text_stops if s in SPECIAL_STOP_TOKENS]
+        if leaked_specials:
+            raise ValueError(
+                f"Special tokens cannot be expressed as text_stops (use stop_tokens): "
+                f"{leaked_specials}"
+            )
+        if self.include_text_stop_in_output and not self.text_stops:
+            raise ValueError("include_text_stop_in_output=True requires non-empty text_stops.")
+        return self
+
+
 class VerifierResult(Record):
     """Pure binary 0/1 outcome plus the separately-logged `parse_ok` diagnostic."""
 

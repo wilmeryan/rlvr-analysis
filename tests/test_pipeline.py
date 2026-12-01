@@ -405,7 +405,7 @@ def test_official_kk_and_perturbed_kk_formatting_and_grading() -> None:
 
 def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
     from rlvr_analysis.data.build_math import format_math_rows
-    from rlvr_analysis.data.templates import build_prompt_messages, stop_strings_for_template
+    from rlvr_analysis.data.templates import build_prompt_messages, stop_policy_for_template
 
     for task in ("math", "kk"):
         msgs = build_prompt_messages("Test puzzle?", task=task, template="qwen_math")
@@ -427,14 +427,15 @@ def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
     assert len(mdf.iloc[0]["prompt"]) == 2
     assert "<|im_start|>" not in mdf.iloc[0]["prompt"][1]["content"]
 
-    qwen_stops, qwen_incl = stop_strings_for_template("qwen_math")
-    assert "<|im_end|>" in qwen_stops
-    assert qwen_incl is False
-    r1_stops, r1_incl = stop_strings_for_template("r1_think")
-    assert "</answer>" in r1_stops
-    assert r1_incl is True
+    qwen_policy = stop_policy_for_template("qwen_math")
+    assert "<|im_end|>" in qwen_policy.stop_tokens
+    assert qwen_policy.text_stops == ()
+    assert qwen_policy.include_text_stop_in_output is False
+    r1_policy = stop_policy_for_template("r1_think")
+    assert "</answer>" in r1_policy.text_stops
+    assert r1_policy.include_text_stop_in_output is True
 
-    # Base model multi-turn hallucination after <|im_end|> must NEVER overwrite true answer
+    # Defense-in-depth: if literal special tokens are present in raw text, verifier cuts on them.
     hallucinated_math = (
         "Step 1: 3+4=7. \\boxed{7}<|im_end|>\n"
         "<|im_start|>user\nWhat is 10+10?<|im_end|>\n"
@@ -453,12 +454,32 @@ def test_train_eval_chatml_parity_and_post_turn_stripping() -> None:
     assert res_k.score == 1.0
     assert res_k.parse_ok is True
 
+    # Realistic vLLM output when skip_special_tokens=True and stop_token_ids failed to halt:
+    # special markers are already stripped, so the verifier CANNOT rescue this — a later
+    # hallucinated turn overwrites the answer. Explicit `stop_token_ids` (+ the eval canary)
+    # are the only real protection.
+    stripped_hallucination_math = (
+        "Step 1: 3+4=7. \\boxed{7}\nuser\nWhat is 10+10?\nassistant\n\\boxed{20}"
+    )
+    res_stripped_m = verify_math(stripped_hallucination_math, "7")
+    assert res_stripped_m.extracted == "20"
+    assert res_stripped_m.score == 0.0
+
+    stripped_hallucination_kk = (
+        "Alice is a knight. Bob is a knave.\n"
+        "user\nAnother puzzle...\n"
+        "assistant\nAlice is a knave. Bob is a knight."
+    )
+    res_stripped_k = verify_kk(stripped_hallucination_kk, {"Alice": "knight", "Bob": "knave"})
+    assert res_stripped_k.score == 0.0
+
     unclosed_r1 = "Thinking...</think><answer>Alice is a pioneer. Bob is a laggard."
     res_r1 = verify_kk(unclosed_r1, {"Alice": "pioneer", "Bob": "laggard"})
     assert res_r1.score == 1.0
 
 
 def test_prepare_verl_model_dir_eos_and_passthrough_template(tmp_path: Path) -> None:
+    from rlvr_analysis.data.templates import stop_policy_for_template
     from rlvr_analysis.train.launch_verl import PASSTHROUGH_CHAT_TEMPLATE, prepare_verl_model_dir
 
     mock_src = tmp_path / "mock_qwen3_base"
@@ -466,28 +487,40 @@ def test_prepare_verl_model_dir_eos_and_passthrough_template(tmp_path: Path) -> 
     (mock_src / "model.safetensors").write_bytes(b"fake_weights")
     (mock_src / "config.json").write_text(json.dumps({"eos_token_id": 151643}))
     (mock_src / "generation_config.json").write_text(json.dumps({"eos_token_id": 151643}))
+    token_to_id = {"<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 151645}
     orig_tok_cfg = {
         "chat_template": "ORIGINAL_CHATML_TEMPLATE",
         "added_tokens_decoder": {
-            "151643": {"content": "<|endoftext|>", "special": True},
-            "151644": {"content": "<|im_start|>", "special": True},
-            "151645": {"content": "<|im_end|>", "special": True},
+            str(tid): {"content": tok, "special": True} for tok, tid in token_to_id.items()
         },
     }
     (mock_src / "tokenizer_config.json").write_text(json.dumps(orig_tok_cfg))
 
-    view_qwen = prepare_verl_model_dir(mock_src, "qwen_math", tmp_path / "views")
-    assert (view_qwen / "model.safetensors").is_symlink()
-    gen_qwen = json.loads((view_qwen / "generation_config.json").read_text())
-    tok_qwen = json.loads((view_qwen / "tokenizer_config.json").read_text())
-    assert gen_qwen["eos_token_id"] == [151643, 151645]
-    assert tok_qwen["chat_template"] == "ORIGINAL_CHATML_TEMPLATE"
+    for tpl in VALID_TEMPLATES:
+        view = prepare_verl_model_dir(mock_src, tpl, tmp_path / "views")
+        assert (view / "model.safetensors").is_symlink()
+        gen_cfg = json.loads((view / "generation_config.json").read_text())
+        tok_cfg = json.loads((view / "tokenizer_config.json").read_text())
+        expected_ids = [token_to_id[t] for t in stop_policy_for_template(tpl).stop_tokens]
+        assert gen_cfg["eos_token_id"] == expected_ids
+        assert set(gen_cfg["eos_token_id"]) == set(expected_ids)
+        if tpl == "qwen_math":
+            assert tok_cfg["chat_template"] == "ORIGINAL_CHATML_TEMPLATE"
+        else:
+            assert tok_cfg["chat_template"] == PASSTHROUGH_CHAT_TEMPLATE
+
     # Source cache directory must remain untouched
     assert json.loads((mock_src / "generation_config.json").read_text())["eos_token_id"] == 151643
 
-    view_r1 = prepare_verl_model_dir(mock_src, "r1_think", tmp_path / "views")
-    tok_r1 = json.loads((view_r1 / "tokenizer_config.json").read_text())
-    assert tok_r1["chat_template"] == PASSTHROUGH_CHAT_TEMPLATE
+    # Missing required policy token in tokenizer_config.json must fail loudly
+    bad_src = tmp_path / "mock_missing_tok"
+    bad_src.mkdir()
+    (bad_src / "config.json").write_text(json.dumps({"eos_token_id": 151643}))
+    (bad_src / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": {"151643": {"content": "<|endoftext|>"}}})
+    )
+    with pytest.raises(ValueError, match="<\\|im_end\\|>"):
+        prepare_verl_model_dir(bad_src, "qwen_math", tmp_path / "views_bad")
 
 
 def test_sft_replay_restores_stripped_chatml_prompts_and_eos(tmp_path: Path) -> None:
@@ -2297,9 +2330,25 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
         def __init__(self, outputs: list[_FakeCand]) -> None:
             self.outputs = outputs
 
+    class _FakeTokenizer:
+        unk_token_id = 0
+
+        def __init__(self) -> None:
+            self._vocab = {"<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 151645}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [self._vocab[text]] if text in self._vocab else [10, 20]
+
+        def convert_tokens_to_ids(self, token: str) -> int | None:
+            return self._vocab.get(token)
+
     class _FakeLLM:
         def __init__(self, **kwargs: object) -> None:
             llm_init_calls.append(kwargs)
+            self._tokenizer = _FakeTokenizer()
+
+        def get_tokenizer(self) -> _FakeTokenizer:
+            return self._tokenizer
 
         def generate(
             self,
@@ -2308,6 +2357,8 @@ def test_eval_svd_bridge_main_multi_lora_orchestration_cpu(
             lora_request: _FakeLoRARequest | None = None,
         ) -> list[_FakeOut]:
             assert lora_request is not None
+            assert sp.kwargs["stop"] is None
+            assert sp.kwargs["stop_token_ids"] == [151643, 151645, 151644]
             seen_loras.append(
                 (lora_request.lora_name, lora_request.lora_int_id, lora_request.lora_path, sp.seed)
             )

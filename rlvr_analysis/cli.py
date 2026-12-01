@@ -14,7 +14,13 @@ import typer
 import yaml
 from pydantic import TypeAdapter
 
-from rlvr_analysis.config import AdapterPaths, EnvSettings, WorkspacePaths, sync_hf_artifacts
+from rlvr_analysis.config import (
+    AdapterPaths,
+    EnvSettings,
+    EvalRunPaths,
+    WorkspacePaths,
+    sync_hf_artifacts,
+)
 from rlvr_analysis.constants import (
     DEFAULT_EXP,
     DEFAULT_INFRA,
@@ -44,13 +50,14 @@ from rlvr_analysis.constants import (
     PromptTemplate,
     RankTarget,
     ReplayMode,
+    StopReason,
     SweepPhase,
     SyncMode,
     TaskName,
     TaskTarget,
 )
-from rlvr_analysis.io_utils import dumps_pretty, read_json, write_jsonl
-from rlvr_analysis.schemas import AdapterConfig, SweepEntry
+from rlvr_analysis.io_utils import dumps_pretty, iter_jsonl, read_json, write_jsonl
+from rlvr_analysis.schemas import AdapterConfig, RolloutKey, SweepEntry
 
 app = typer.Typer(
     name="rlvr",
@@ -73,6 +80,14 @@ def hydra_override(key: str, value: Any) -> str:
 def _lora_presets(rank: RankTarget, all_ranks: tuple[LoraPreset, ...]) -> list[str]:
     """Resolve `--rank` into `configs/lora/` preset names (`all` keeps the given run order)."""
     return [p.value for p in all_ranks] if rank is RankTarget.ALL else [f"r{rank}"]
+
+
+def _hydra_aux_args(name: str) -> list[str]:
+    """Keep dry-run and non-training Hydra output dirs out of real `runs/<exp_name>/` dirs."""
+    return [
+        "hydra.output_subdir=null",
+        f"hydra.run.dir=${{runs_root}}/_hydra/{name}",
+    ]
 
 
 def _run_module(module: PipelineModule, args: list[str]) -> None:
@@ -103,9 +118,11 @@ def train(
     ] = None,
 ) -> None:
     """Launch a single Dr. GRPO RL run via Hydra -> verl."""
+    hydra_args = _hydra_aux_args("dry_run") if dry_run else []
     _run_module(
         PipelineModule.TRAIN,
         [
+            *hydra_args,
             hydra_override("+exp", exp),
             hydra_override("seed", seed),
             hydra_override("infra", infra),
@@ -205,12 +222,17 @@ def data(
     if task in (TaskTarget.ALL, TaskTarget.MATH):
         _run_module(
             PipelineModule.BUILD_MATH,
-            [hydra_override("task", TaskName.MATH), hydra_override("task.template", template)],
+            [
+                *_hydra_aux_args("data_math"),
+                hydra_override("task", TaskName.MATH),
+                hydra_override("task.template", template),
+            ],
         )
     if task in (TaskTarget.ALL, TaskTarget.KK):
         _run_module(
             PipelineModule.BUILD_KK,
             [
+                *_hydra_aux_args("data_kk"),
                 hydra_override("task", TaskName.KK),
                 hydra_override("task.template", template),
                 hydra_override("task.use_one_shot_n2", one_shot_n2),
@@ -226,7 +248,10 @@ def init_lora(
 ) -> None:
     """Create deterministic Step-0 A_0 PEFT adapters (explicitly excluding lm_head)."""
     for r_cfg in _lora_presets(rank, (LoraPreset.R1, LoraPreset.R32)):
-        _run_module(PipelineModule.INIT_LORA, [hydra_override("lora", r_cfg)])
+        _run_module(
+            PipelineModule.INIT_LORA,
+            [*_hydra_aux_args("init_lora"), hydra_override("lora", r_cfg)],
+        )
 
 
 @app.command("step0-audit")
@@ -237,7 +262,7 @@ def step0_audit(
     ] = None,
 ) -> None:
     """Run 10-minute Step-0 template audit on Qwen3-8B-Base and dump Gate 1 manual_check.md."""
-    _run_module(PipelineModule.STEP0_AUDIT, list(override or []))
+    _run_module(PipelineModule.STEP0_AUDIT, [*_hydra_aux_args("step0_audit"), *(override or [])])
 
 
 @app.command("sft-replay")
@@ -325,6 +350,7 @@ def eval_ckpt(
     _run_module(
         PipelineModule.EVAL_CHECKPOINT,
         [
+            *_hydra_aux_args("eval"),
             hydra_override("task", task),
             hydra_override("eval.adapter_path", adapter),
             hydra_override("eval.lora_mask", lora_mask),
@@ -371,7 +397,10 @@ def autopsy(
     ] = None,
 ) -> None:
     """Compute Base->RL flip tables, 3-way failure-mode transitions, and transcripts."""
-    _run_module(PipelineModule.AUTOPSY, [hydra_override("task", task), *(override or [])])
+    _run_module(
+        PipelineModule.AUTOPSY,
+        [*_hydra_aux_args("autopsy"), hydra_override("task", task), *(override or [])],
+    )
 
 
 @app.command()
@@ -382,7 +411,7 @@ def plots(
     ] = None,
 ) -> None:
     """Render Post 1 headline SVGs (Figs 1–4) from logged eval summaries & metrics."""
-    _run_module(PipelineModule.PLOTS, list(override or []))
+    _run_module(PipelineModule.PLOTS, [*_hydra_aux_args("plots"), *(override or [])])
 
 
 @app.command("svd-tracks")
@@ -419,8 +448,7 @@ def svd_tracks(
     _run_module(
         PipelineModule.SVD_TRACKS,
         [
-            "hydra.output_subdir=null",
-            "hydra.run.dir=${runs_root}/_hydra/svd_tracks",
+            *_hydra_aux_args("svd_tracks"),
             hydra_override("+svd.run", run),
             hydra_override("+svd.compare_run", compare_run),
             hydra_override("+svd.with_readout", with_readout),
@@ -477,8 +505,7 @@ def eval_svd_bridge(
     _run_module(
         PipelineModule.EVAL_SVD_BRIDGE,
         [
-            "hydra.output_subdir=null",
-            "hydra.run.dir=${runs_root}/_hydra/eval_svd_bridge",
+            *_hydra_aux_args("eval_svd_bridge"),
             hydra_override("task", task),
             hydra_override("+bridge.adapter_path", adapter),
             hydra_override("+bridge.n_samples", n_samples),
@@ -515,8 +542,7 @@ def svd_plots(
     _run_module(
         PipelineModule.SVD_PLOTS,
         [
-            "hydra.output_subdir=null",
-            "hydra.run.dir=${runs_root}/_hydra/svd_plots",
+            *_hydra_aux_args("svd_plots"),
             hydra_override("+svd_plots.run", run),
             hydra_override("+svd_plots.bridge_summary", bridge_summary),
             hydra_override("+svd_plots.out_dir", out_dir),
@@ -692,6 +718,13 @@ def smoke_test(
         bool,
         typer.Option("--sft/--no-sft", help="Also verify 1-epoch SFT replay on dumped rollouts"),
     ] = True,
+    run_eval: Annotated[
+        bool,
+        typer.Option(
+            "--eval/--no-eval",
+            help="Also verify offline eval_checkpoint (vLLM LoRA + stop_token_ids termination)",
+        ),
+    ] = True,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print resolved smoke commands without GPU execution")
     ] = False,
@@ -712,14 +745,17 @@ def smoke_test(
 
     if dry_run:
         typer.echo("=== SMOKE TEST DRY RUN (Qwen3-0.6B-Base, 3 steps) ===")
-        _run_module(PipelineModule.TRAIN, [*base_args, hydra_override("dry_run", True)])
+        _run_module(
+            PipelineModule.TRAIN,
+            [*_hydra_aux_args("dry_run"), *base_args, hydra_override("dry_run", True)],
+        )
         return
 
     typer.echo("[smoke-test 1/4] Building tiny K&K smoke dataset (64 train / 16 val)...")
-    _run_module(PipelineModule.BUILD_KK, base_args)
+    _run_module(PipelineModule.BUILD_KK, [*_hydra_aux_args("smoke_data"), *base_args])
 
     typer.echo("[smoke-test 2/4] Initializing Step-0 A_0 PEFT adapter (Qwen3-0.6B-Base, r=4)...")
-    _run_module(PipelineModule.INIT_LORA, base_args)
+    _run_module(PipelineModule.INIT_LORA, [*_hydra_aux_args("smoke_init_lora"), *base_args])
 
     typer.echo("[smoke-test 3/4] Running 3-step verl Dr. GRPO + vLLM rollout...")
     _run_module(PipelineModule.TRAIN, base_args)
@@ -732,8 +768,9 @@ def smoke_test(
     def _load_adapter_config(adapter_dir: Path) -> AdapterConfig:
         return AdapterConfig.model_validate(read_json(AdapterPaths(root=adapter_dir).config_file))
 
+    final_ckpt_dir = smoke_paths.step_ckpt_dir(SMOKE_FINAL_MILESTONE_STEP)
     step0_cfg = _load_adapter_config(smoke_paths.step0_dir)
-    final_cfg = _load_adapter_config(smoke_paths.step_ckpt_dir(SMOKE_FINAL_MILESTONE_STEP))
+    final_cfg = _load_adapter_config(final_ckpt_dir)
     assert step0_cfg.r == SMOKE_LORA_RANK, step0_cfg
     assert final_cfg.r == SMOKE_LORA_RANK, final_cfg
     assert final_cfg.lora_alpha == SMOKE_LORA_ALPHA, final_cfg
@@ -745,8 +782,48 @@ def smoke_test(
         f"+ {len(gz_files)} gzipped rollout batch(es)."
     )
 
+    if run_eval:
+        from rlvr_analysis.eval.eval_checkpoint import eval_adapter_tag
+
+        typer.echo(
+            "[smoke-test bonus] Running offline eval_checkpoint on smoke_kk_val (16 prompts)..."
+        )
+        _run_module(
+            PipelineModule.EVAL_CHECKPOINT,
+            [
+                *_hydra_aux_args("smoke_eval"),
+                *base_args,
+                hydra_override("eval.adapter_path", final_ckpt_dir),
+                hydra_override("eval.n_samples", 1),
+            ],
+        )
+        eval_paths = EvalRunPaths(
+            root=ws.eval_run_dir(
+                task=TaskName.KK,
+                tag=eval_adapter_tag(final_ckpt_dir),
+                n_samples=1,
+            )
+        )
+        eval_rows = list(iter_jsonl(eval_paths.rollouts_file))
+        assert eval_rows, f"No offline eval rollouts written to {eval_paths.rollouts_file}"
+        n_hit_length = sum(
+            1
+            for row in eval_rows
+            if str(row.get(RolloutKey.STOP_REASON, "")).lower() == StopReason.LENGTH.value
+        )
+        assert n_hit_length < len(eval_rows), (
+            f"All {len(eval_rows)} smoke eval completions hit max_tokens "
+            f"(stop_token_ids may not be firing; see {eval_paths.rollouts_file})."
+        )
+        typer.echo(
+            f"  [OK] Offline eval_checkpoint: {len(eval_rows) - n_hit_length}/{len(eval_rows)} "
+            f"completions stopped before max_tokens."
+        )
+
     if run_sft:
         typer.echo("[smoke-test bonus] Running 1-epoch MLE SFT replay on dumped smoke batch...")
+        # Forward non-algo overrides (e.g. runs_root, logging.*) without passing dr_grpo keys to sft_replay.
+        sft_extra = [ov for ov in (override or []) if not ov.lstrip("+~").startswith("algo.")]
         _run_module(
             PipelineModule.SFT_REPLAY,
             [
@@ -763,8 +840,11 @@ def smoke_test(
                 hydra_override("algo.batch_size", 8),
                 hydra_override("algo.micro_batch_size", 2),
                 hydra_override("algo.max_seq_len", 1024),
+                hydra_override("post", "smoke_test"),
+                hydra_override("exp_group", "smoke_e2e_sft"),
                 hydra_override("exp_name", SMOKE_SFT_RUN_NAME),
                 wandb_override,
+                *sft_extra,
             ],
         )
 

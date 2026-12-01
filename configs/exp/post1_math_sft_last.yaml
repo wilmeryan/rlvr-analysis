@@ -8,5 +8,5 @@ algo:
   source_run: post1_math_r32_s1
 
 post: post1_sft
-exp_group: post1_math_sft_${algo.mode}_r${lora.rank}
+exp_group: post1_${task.name}_sft_${algo.mode}_r${lora.rank}
 exp_name: ${exp_group}_from_${algo.source_run}_s${seed}

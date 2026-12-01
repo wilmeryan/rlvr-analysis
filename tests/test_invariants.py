@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from rlvr_analysis.config import RunPaths
 from rlvr_analysis.constants import (
     ATTN_LORA_MODULES,
     CONFIGS_DIR,
@@ -15,10 +16,18 @@ from rlvr_analysis.constants import (
     FORBIDDEN_LORA_TARGETS,
     GRPO_ADV_ESTIMATOR,
     MLP_LORA_MODULES,
+    RUNTIME_VERSIONS_FILENAME,
+    VERL_LORA_LOAD_FORMAT,
     AlgoName,
 )
 from rlvr_analysis.train.init_lora import validate_lora_targets
-from rlvr_analysis.train.launch_verl import assert_dr_grpo_invariants, build_verl_command
+from rlvr_analysis.train.launch_verl import (
+    UNFORWARDED_ALGO_KEYS,
+    _build_algo_verl_overrides,
+    assert_dr_grpo_invariants,
+    build_verl_command,
+    collect_runtime_versions,
+)
 
 ALL_EXPS = sorted(p.stem for p in (CONFIGS_DIR / "exp").glob("*.yaml"))
 LORA_PRESETS = sorted(p.stem for p in (CONFIGS_DIR / "lora").glob("*.yaml"))
@@ -154,3 +163,161 @@ def test_hydra_never_writes_to_root_outputs(compose_cfg) -> None:
         )
     assert cfg.hydra.run.dir == "runs/post1_kk_r32_s1/hydra"
     assert cfg.hydra.job.chdir is False
+
+
+def test_verl_launcher_consumes_every_algo_config_key(compose_cfg) -> None:
+    """Every key under `cfg.algo` must be forwarded to verl or explicitly allowlisted."""
+    cfg = compose_cfg("+exp=post1_kk_r32")
+    declared_keys = {str(k) for k in cfg.algo}
+
+    class _ReadTracker:
+        def __init__(self, wrapped) -> None:
+            self._wrapped = wrapped
+            self.read_keys: set[str] = set()
+
+        def __getattr__(self, name: str):
+            self.read_keys.add(name)
+            return getattr(self._wrapped, name)
+
+    tracker = _ReadTracker(cfg.algo)
+    overrides = _build_algo_verl_overrides(tracker)
+    assert overrides  # sanity
+
+    allowlisted = set(UNFORWARDED_ALGO_KEYS)
+    dropped = declared_keys - tracker.read_keys - allowlisted
+    assert not dropped, (
+        f"cfg.algo keys silently dropped by launch_verl.py: {sorted(dropped)}. "
+        "Forward them in `_build_algo_verl_overrides` or document them in `UNFORWARDED_ALGO_KEYS`."
+    )
+    stale_allowlist = allowlisted & tracker.read_keys
+    assert not stale_allowlist, (
+        f"Keys in UNFORWARDED_ALGO_KEYS are actually forwarded: {sorted(stale_allowlist)}"
+    )
+    unknown_allowlist = allowlisted - declared_keys
+    assert not unknown_allowlist, (
+        f"Keys in UNFORWARDED_ALGO_KEYS no longer exist in cfg.algo: {sorted(unknown_allowlist)}"
+    )
+
+
+def test_verl_launcher_forwards_betas_load_format_and_kl_reward(compose_cfg, tmp_path) -> None:
+    rl_cfg = compose_cfg("+exp=post1_kk_r32")
+    sft_cfg = compose_cfg("+exp=post1_kk_sft_last")
+
+    # RL and SFT replay share the same AdamW betas in config and consume the same two keys.
+    assert (float(rl_cfg.algo.adam_beta1), float(rl_cfg.algo.adam_beta2)) == (0.9, 0.95)
+    assert (float(sft_cfg.algo.adam_beta1), float(sft_cfg.algo.adam_beta2)) == (
+        float(rl_cfg.algo.adam_beta1),
+        float(rl_cfg.algo.adam_beta2),
+    )
+
+    cmd, _ = build_verl_command(rl_cfg, tmp_path)
+    assert "actor_rollout_ref.actor.optim.betas=[0.9,0.95]" in cmd
+    assert f"actor_rollout_ref.rollout.load_format={VERL_LORA_LOAD_FORMAT}" in cmd
+    assert "algorithm.use_kl_in_reward=False" in cmd
+
+    # Overriding betas flows through to the CLI command rather than staying hardcoded.
+    custom_cfg = compose_cfg("+exp=post1_kk_r32", "algo.adam_beta1=0.85", "algo.adam_beta2=0.98")
+    custom_cmd, _ = build_verl_command(custom_cfg, tmp_path)
+    assert "actor_rollout_ref.actor.optim.betas=[0.85,0.98]" in custom_cmd
+
+
+def test_runtime_versions_collector_and_run_path(tmp_path) -> None:
+    rp = RunPaths(root=tmp_path / "exp")
+    assert rp.runtime_versions_file == tmp_path / "exp" / RUNTIME_VERSIONS_FILENAME
+
+    versions = collect_runtime_versions(("pytest", "definitely_not_an_installed_pkg_xyz"))
+    assert isinstance(versions["pytest"], str)
+    assert versions["pytest"]
+    assert versions["definitely_not_an_installed_pkg_xyz"] is None
+
+
+def test_all_hydra_config_groups_compose_and_resolve(compose_cfg) -> None:
+    """Every config group option in `configs/` must compose and resolve with zero broken interpolations."""
+    from omegaconf import OmegaConf
+
+    default_cfg = compose_cfg()
+    OmegaConf.to_container(default_cfg, resolve=True)
+    assert default_cfg.model.name == "qwen3_8b_base"
+    assert default_cfg.algo.name == "dr_grpo"
+    assert default_cfg.task.name == "kk"
+    assert default_cfg.lora.rank == 32
+    assert default_cfg.infra.name == "h100_1gpu"
+    assert default_cfg.logging.use_wandb is True
+
+    for group in ("model", "algo", "task", "lora", "infra", "logging"):
+        options = sorted(p.stem for p in (CONFIGS_DIR / group).glob("*.yaml"))
+        assert options, f"Empty Hydra config group: {group}"
+        for opt in options:
+            cfg = compose_cfg(f"{group}={opt}")
+            OmegaConf.to_container(cfg, resolve=True)
+
+    for exp in ALL_EXPS:
+        cfg = compose_cfg(f"+exp={exp}")
+        OmegaConf.to_container(cfg, resolve=True)
+
+    offline = compose_cfg("logging=none")
+    assert offline.logging.use_wandb is False
+    assert offline.logging.hf_sync_enabled is False
+
+
+def test_hydra_exp_presets_compose_cleanly_under_overrides(compose_cfg) -> None:
+    """Overriding task, lora, rank, model, infra, or logging after `+exp=` must stay consistent."""
+    # Swapping lora or task after +exp must update exp_group, exp_name, adapter dir, and default LR
+    swapped_lora = compose_cfg("+exp=post1_kk_r32", "lora=r1")
+    assert swapped_lora.exp_group == "post1_kk_r1"
+    assert swapped_lora.exp_name == "post1_kk_r1_s1"
+    assert swapped_lora.lora.init_adapter_dir == "artifacts/init_adapters/r1_seed42"
+    assert swapped_lora.algo.lr == 3e-5
+
+    swapped_task = compose_cfg("+exp=post1_kk_r32", "task=math")
+    assert swapped_task.exp_group == "post1_math_r32"
+    assert swapped_task.exp_name == "post1_math_r32_s1"
+
+    swapped_ks = compose_cfg("+exp=killswitch_kk", "task=math")
+    assert swapped_ks.exp_group == "killswitch_math"
+    assert swapped_ks.exp_name == "killswitch_math_s1"
+
+    swapped_sft = compose_cfg(
+        "+exp=post1_kk_sft_last", "task=math", "lora=r1", "algo.mode=chrono", "seed=2"
+    )
+    assert swapped_sft.exp_group == "post1_math_sft_chrono_r1"
+    assert swapped_sft.exp_name == "post1_math_sft_chrono_r1_from_post1_kk_r32_s1_s2"
+    assert swapped_sft.lora.init_adapter_dir == "artifacts/init_adapters/r1_seed42"
+
+    # Overriding lora.rank directly must keep init_adapter_dir and exp_name in sync
+    custom_rank = compose_cfg("+exp=post1_kk_r32", "lora.rank=8")
+    assert custom_rank.exp_name == "post1_kk_r8_s1"
+    assert custom_rank.lora.init_adapter_dir == "artifacts/init_adapters/r8_seed42"
+
+    smoke_rank = compose_cfg("+exp=smoke_e2e", "lora.rank=8", "infra=h100_1gpu", "logging=none")
+    assert smoke_rank.lora.init_adapter_dir == "artifacts/init_adapters/smoke_r8_seed42"
+    assert smoke_rank.infra.name == "h100_1gpu"
+    assert smoke_rank.logging.use_wandb is False
+
+    # Swapping model propagates max_response_tokens into Dr. GRPO's loss_scale_factor
+    small_model = compose_cfg("+exp=post1_kk_r32", "model=qwen3_0p6b_base")
+    assert small_model.algo.loss_scale_factor == 512
+
+
+def test_cli_dry_run_never_creates_experiment_run_dir(tmp_path) -> None:
+    """`--dry-run` must route Hydra metadata to `_hydra/dry_run`, never polluting `runs/<exp>`."""
+    import subprocess
+    import sys
+
+    for cli_args, forbidden_dir in (
+        (
+            ["train", "--exp", "killswitch_kk", "--dry-run", "-o", f"runs_root={tmp_path}"],
+            tmp_path / "killswitch_kk_s1",
+        ),
+        (
+            ["smoke-test", "--dry-run", "-o", f"runs_root={tmp_path}"],
+            tmp_path / "smoke_e2e_s1",
+        ),
+    ):
+        subprocess.run(
+            [sys.executable, "-m", "rlvr_analysis.cli", *cli_args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert not forbidden_dir.exists(), f"Dry run created ghost run dir: {forbidden_dir}"

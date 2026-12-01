@@ -10,16 +10,21 @@ import itertools
 
 import pytest
 
-from rlvr_analysis.constants import PromptTemplate, TaskName
+from rlvr_analysis.constants import SPECIAL_STOP_TOKENS, PromptTemplate, TaskName
 from rlvr_analysis.data import templates
 from rlvr_analysis.data.templates import (
     KK_ONE_SHOT_N2,
     build_prompt_messages,
     render_prompt,
-    stop_strings_for_template,
+    stop_policy_for_template,
 )
 from rlvr_analysis.data.verifiers import verify_kk
-from rlvr_analysis.schemas import ChatMessage
+from rlvr_analysis.eval.sampling import (
+    assert_no_mid_sequence_stop_tokens,
+    resolve_stop_token_ids,
+    sampling_params_kwargs,
+)
+from rlvr_analysis.schemas import ChatMessage, StopPolicy
 
 QUESTION = "What is 2+2?"
 MATH_SYS = "Please reason step by step, and put your final answer within \\boxed{}."
@@ -171,30 +176,125 @@ def test_unknown_template_or_task_is_rejected() -> None:
     with pytest.raises(ValueError, match="gsm8k"):
         render_prompt(QUESTION, task="gsm8k")
     with pytest.raises(ValueError, match="chatml"):
-        stop_strings_for_template("chatml")
+        stop_policy_for_template("chatml")
 
 
 # ---------------------------------------------------------------------------
-# Stop strings
+# Stop policies, vLLM SamplingParams kwargs & mid-sequence canary
 # ---------------------------------------------------------------------------
-def test_stop_strings_per_template() -> None:
-    assert stop_strings_for_template("qwen_math") == (
-        ["<|im_end|>", "<|endoftext|>", "<|im_start|>"],
-        False,
+def test_stop_policy_per_template() -> None:
+    assert stop_policy_for_template("qwen_math") == StopPolicy(
+        stop_tokens=("<|endoftext|>", "<|im_end|>", "<|im_start|>"),
+        text_stops=(),
+        include_text_stop_in_output=False,
     )
     # r1_think keeps `</answer>` in the output so the verifier sees a closed answer region
-    assert stop_strings_for_template("r1_think") == (
-        ["</answer>", "<|im_end|>", "<|endoftext|>"],
-        True,
+    assert stop_policy_for_template("r1_think") == StopPolicy(
+        stop_tokens=("<|endoftext|>", "<|im_end|>"),
+        text_stops=("</answer>",),
+        include_text_stop_in_output=True,
     )
-    assert stop_strings_for_template("no_template") == (
-        ["<|endoftext|>", "<|im_end|>", "\nQuestion:"],
-        False,
+    assert stop_policy_for_template("no_template") == StopPolicy(
+        stop_tokens=("<|endoftext|>", "<|im_end|>"),
+        text_stops=("\nQuestion:",),
+        include_text_stop_in_output=False,
     )
 
 
 @pytest.mark.parametrize("template", ALL_TEMPLATES)
-def test_every_template_stops_on_end_of_turn_tokens(template: PromptTemplate) -> None:
-    stops, _ = stop_strings_for_template(template)
-    assert {"<|im_end|>", "<|endoftext|>"} <= set(stops)
-    assert len(stops) == len(set(stops))
+def test_every_template_separates_special_tokens_from_text_stops(template: PromptTemplate) -> None:
+    policy = stop_policy_for_template(template)
+    assert {"<|im_end|>", "<|endoftext|>"} <= set(policy.stop_tokens)
+    assert SPECIAL_STOP_TOKENS.isdisjoint(policy.text_stops)
+    assert len(policy.stop_tokens) == len(set(policy.stop_tokens))
+    assert len(policy.text_stops) == len(set(policy.text_stops))
+
+
+def test_stop_policy_rejects_special_tokens_as_text_stops_and_invalid_combos() -> None:
+    with pytest.raises(ValueError, match="text_stops"):
+        StopPolicy(stop_tokens=("<|endoftext|>",), text_stops=("<|im_end|>",))
+    with pytest.raises(ValueError, match="SPECIAL_STOP_TOKENS"):
+        StopPolicy(stop_tokens=("</answer>",))
+    with pytest.raises(ValueError, match="at least one"):
+        StopPolicy(stop_tokens=())
+    with pytest.raises(ValueError, match="include_text_stop_in_output"):
+        StopPolicy(stop_tokens=("<|endoftext|>",), include_text_stop_in_output=True)
+
+
+class _FakeQwenTokenizer:
+    unk_token_id = 0
+
+    def __init__(self, vocab: dict[str, int] | None = None) -> None:
+        self._vocab = vocab or {
+            "<|endoftext|>": 151643,
+            "<|im_start|>": 151644,
+            "<|im_end|>": 151645,
+        }
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if text in self._vocab:
+            return [self._vocab[text]]
+        # Unregistered special strings split into multiple subwords on real BPE tokenizers.
+        return [10, 20, 30]
+
+    def convert_tokens_to_ids(self, token: str) -> int | None:
+        return self._vocab.get(token)
+
+
+def test_sampling_params_kwargs_uses_stop_token_ids_and_text_only_stops() -> None:
+    tok = _FakeQwenTokenizer()
+
+    qwen_kw = sampling_params_kwargs(
+        tok, "qwen_math", n=1, temperature=0.6, top_p=0.95, max_tokens=2048
+    )
+    assert qwen_kw["stop"] is None
+    assert qwen_kw["include_stop_str_in_output"] is False
+    assert qwen_kw["stop_token_ids"] == [151643, 151645, 151644]
+    assert "seed" not in qwen_kw
+
+    r1_kw = sampling_params_kwargs(
+        tok, "r1_think", n=8, temperature=1.0, top_p=1.0, max_tokens=2048, seed=7
+    )
+    assert r1_kw["stop"] == ["</answer>"]
+    assert r1_kw["include_stop_str_in_output"] is True
+    assert r1_kw["stop_token_ids"] == [151643, 151645]
+    assert r1_kw["seed"] == 7
+
+    no_tpl_kw = sampling_params_kwargs(
+        tok, "no_template", n=1, temperature=0.6, top_p=0.95, max_tokens=2048
+    )
+    assert no_tpl_kw["stop"] == ["\nQuestion:"]
+    assert no_tpl_kw["include_stop_str_in_output"] is False
+    assert no_tpl_kw["stop_token_ids"] == [151643, 151645]
+
+
+def test_resolve_stop_token_ids_rejects_unmapped_or_split_tokens() -> None:
+    policy = stop_policy_for_template("qwen_math")
+
+    missing_im_end = _FakeQwenTokenizer({"<|endoftext|>": 151643, "<|im_start|>": 151644})
+    with pytest.raises(ValueError, match="<\\|im_end\\|>"):
+        resolve_stop_token_ids(missing_im_end, policy)
+
+    unk_mapped = _FakeQwenTokenizer(
+        {"<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 0}
+    )
+    with pytest.raises(ValueError, match="unk_token_id"):
+        resolve_stop_token_ids(unk_mapped, policy)
+
+
+def test_mid_sequence_stop_token_canary() -> None:
+    stop_ids = [151643, 151645, 151644]
+
+    # Valid completions: no stop token, stop token only at final position, or empty/1-token.
+    assert_no_mid_sequence_stop_tokens([], stop_ids)
+    assert_no_mid_sequence_stop_tokens([151645], stop_ids)
+    assert_no_mid_sequence_stop_tokens([100, 200, 300], stop_ids)
+    assert_no_mid_sequence_stop_tokens([100, 200, 151645], stop_ids)
+
+    # Broken completions: stop token appeared before the end (generation failed to halt).
+    with pytest.raises(RuntimeError, match=r"151645.*position 1"):
+        assert_no_mid_sequence_stop_tokens([100, 151645, 200, 300], stop_ids, context="p1/s0")
+    with pytest.raises(RuntimeError, match=r"151644.*position 0"):
+        assert_no_mid_sequence_stop_tokens([151644, 200], stop_ids)
+    with pytest.raises(RuntimeError, match=r"151643.*position 2"):
+        assert_no_mid_sequence_stop_tokens([10, 20, 151643, 151645], stop_ids)

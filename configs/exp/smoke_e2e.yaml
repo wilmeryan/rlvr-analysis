@@ -15,7 +15,7 @@ exp_name: smoke_e2e_s${seed}
 lora:
   rank: 4
   alpha: 32
-  init_adapter_dir: ${artifacts_root}/init_adapters/smoke_r4_seed${lora.init_seed}
+  init_adapter_dir: ${artifacts_root}/init_adapters/smoke_r${lora.rank}_seed${lora.init_seed}
 
 algo:
   prompts_per_step: 8

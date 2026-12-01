@@ -5,8 +5,8 @@ defaults:
   - override /algo: dr_grpo
 
 post: post1_killswitch
-exp_group: killswitch_kk
-exp_name: killswitch_kk_s${seed}
+exp_group: killswitch_${task.name}
+exp_name: ${exp_group}_s${seed}
 
 task:
   total_steps: 50
