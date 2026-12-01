@@ -1,8 +1,8 @@
-# Declarative sweep manifest for Post 1: Switch vs. Skill in RLVR
-# Executed via: scripts/run_sweep.sh experiments/post1_switch_vs_skill/sweep.yaml <phase>
+# Declarative sweep manifest
+# Executed via: scripts/run_sweep.sh experiments/post1/sweep.yaml <phase>
 # Resumable: any run with runs/<exp_name>/DONE is skipped automatically.
 
-post: post1_switch_vs_skill
+post: post1
 
 killswitch:
   - exp: killswitch_kk
@@ -13,7 +13,6 @@ killswitch:
     overrides: []
 
 lr_sweep:
-  # 60-step 3-point LR sanity checks separately for r=32 and r=1 on K&K
   - exp: post1_kk_r32
     seed: 1
     overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=3e-5", "exp_name=lr_kk_r32_3e5", "exp_group=post1_lr_sweep_r32"]
@@ -34,8 +33,6 @@ lr_sweep:
     overrides: ["task.total_steps=60", "task.milestone_steps=[0,10,20,50,60]", "algo.lr=1e-4", "exp_name=lr_kk_r1_1e4", "exp_group=post1_lr_sweep_r1"]
 
 matrix:
-  # Core 2x2 x 2 seeds (identical Step-0 A_0 across seeds; only rollout/data seed varies)
-  # Update algo.lr in configs/lora/{r1,r32}.yaml after lr_sweep before launching!
   - exp: post1_math_r32
     seed: 1
     overrides: []
