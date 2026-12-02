@@ -186,6 +186,32 @@ def test_math_text_after_end_of_turn_is_ignored() -> None:
         assert verify_math(rf"no box{marker}\boxed{{10}}", "10").parse_ok is False
 
 
+def test_math_verifier_works_in_non_main_thread() -> None:
+    """verl runs custom reward functions in worker threads where signal.alarm() fails."""
+    import threading
+
+    cases = [
+        (r"\boxed{\frac{\cos x}{\sin x}}", r"\cot x", 1.0),
+        (r"\boxed{\frac{6}{5}}", r"\frac65", 1.0),
+        (r"\boxed{58500}", "58,500", 1.0),
+        (r"\boxed{0.5}", r"\frac{1}{2}", 1.0),
+        (r"\boxed{0.6}", r"\frac{1}{2}", 0.0),
+    ]
+    results: list[tuple[float, float]] = []
+
+    def _worker() -> None:
+        for completion, gold, expected in cases:
+            out = compute_score("math", completion, gold)
+            results.append((out["score"], expected))
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join()
+    assert len(results) == len(cases)
+    for got, expected in results:
+        assert got == expected
+
+
 def test_extract_last_boxed() -> None:
     assert extract_last_boxed(r"\boxed{a} and \boxed{b{c}d}") == "b{c}d"
     assert extract_last_boxed(r"\boxed{ spaced }") == "spaced"

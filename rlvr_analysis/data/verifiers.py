@@ -8,7 +8,9 @@ Exposes `compute_score(data_source, solution_str, ground_truth, extra_info)` mat
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 from typing import Any
 
 from math_verify import ExprExtractionConfig, LatexExtractionConfig, parse, verify
@@ -88,6 +90,10 @@ def _prepare_answer_regions(solution_str: str) -> tuple[str, str]:
     return clean_str, clean_str
 
 
+_MATH_VERIFY_TIMEOUT_SEC = 5
+_MAX_SYMBOLIC_BOXED_CHARS = 1024
+
+
 def verify_math(solution_str: str, ground_truth: str) -> VerifierResult:
     """Verify a MATH completion with HuggingFace `math-verify` symbolic equivalence."""
     _clean_str, region = _prepare_answer_regions(solution_str)
@@ -96,8 +102,21 @@ def verify_math(solution_str: str, ground_truth: str) -> VerifierResult:
     if not boxed:
         return VerifierResult(score=0.0, parse_ok=False)
 
+    gold_str = str(ground_truth).strip()
+    if len(boxed) > _MAX_SYMBOLIC_BOXED_CHARS:
+        return VerifierResult(
+            score=float(boxed.strip() == gold_str), parse_ok=True, extracted=boxed
+        )
+
+    # math-verify uses signal.alarm() when timeouts are enabled, which raises ValueError inside
+    # non-main threads (such as verl's Ray asyncio RewardLoopWorker). Disable signal timeouts
+    # off the main thread so symbolic equivalence never silently degrades to raw string equality.
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    timeout_sec: Any = _MATH_VERIFY_TIMEOUT_SEC if is_main_thread else None
+    if not is_main_thread:
+        logging.getLogger("math_verify").setLevel(logging.ERROR)
+
     try:
-        gold_str = str(ground_truth).strip()
         gold_wrapped = (
             f"${gold_str}$"
             if (not gold_str.startswith("$") and BOXED_COMMAND not in gold_str)
@@ -106,12 +125,13 @@ def verify_math(solution_str: str, ground_truth: str) -> VerifierResult:
         configs = [LatexExtractionConfig(), ExprExtractionConfig()]
         is_correct = bool(
             verify(
-                parse(gold_wrapped, extraction_config=configs),
-                parse(f"${boxed}$", extraction_config=configs),
+                parse(gold_wrapped, extraction_config=configs, parsing_timeout=timeout_sec),
+                parse(f"${boxed}$", extraction_config=configs, parsing_timeout=timeout_sec),
+                timeout_seconds=timeout_sec,
             )
         )
     except Exception:
-        is_correct = boxed.strip() == str(ground_truth).strip()
+        is_correct = boxed.strip() == gold_str
 
     return VerifierResult(score=float(is_correct), parse_ok=True, extracted=boxed)
 
