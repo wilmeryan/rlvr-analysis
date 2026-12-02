@@ -5,10 +5,11 @@
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
+[![Weights & Biases](https://img.shields.io/badge/Weights_%26_Biases-Experiments-FFBE00?logo=weightsandbiases&logoColor=black)](https://forge.coreweave.com/wandb/wilmer/rlvr-analysis/workspace?nw=nwuserwilmer)
 
 An experimental research harness for studying **RLVR (Reinforcement Learning with Verifiable Rewards)**, **LLM post-training**, and **LoRA dynamics** using rented **Vast.ai** GPUs.
 
-The repo is built to run controlled, reproducible LoRA post-training experiments on base language models and capture checkpoints, rollouts, and weight telemetry along the way—so behavioral evaluation and white-box interpretability analyses can be run offline against saved artifacts. *(Work in progress—research write-ups to follow.)*
+The repo is built to run controlled, reproducible LoRA post-training experiments on base language models and capture checkpoints, rollouts, and weight telemetry along the way—so behavioral evaluation and white-box interpretability analyses can be run offline against saved artifacts. Live experiment runs are tracked on [Weights & Biases](https://forge.coreweave.com/wandb/wilmer/rlvr-analysis/workspace?nw=nwuserwilmer). *(Work in progress—research write-ups to follow.)*
 
 ## What It's For
 
