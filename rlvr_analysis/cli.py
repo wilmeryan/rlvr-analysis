@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import shlex
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -202,6 +203,12 @@ def sweep(
             dry_run=dry_run,
             override=list(entry.overrides),
         )
+        # Once a sweep run completes and writes DONE (after HF Hub push), its ~32 GB FSDP
+        # optimizer `latest/` shard is no longer needed for resume — prune it so multi-run
+        # sweeps stay well within Vast.ai disk budgets while preserving all milestone adapters.
+        if not dry_run and run_paths.done_file.exists() and run_paths.latest_ckpt_dir.exists():
+            shutil.rmtree(run_paths.latest_ckpt_dir, ignore_errors=True)
+            typer.echo(f"  Pruned completed optimizer shard: {run_paths.latest_ckpt_dir}")
 
     if not dry_run:
         from rlvr_analysis.ops import maybe_auto_stop_vast_instance
