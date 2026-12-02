@@ -183,6 +183,16 @@ VAST_PRESETS: dict[VastPreset, VastOfferSpec] = {
         min_reliability=0.95,
         min_cuda=12.1,
     ),
+    VastPreset.H100_4GPU: VastOfferSpec(
+        num_gpus=4,
+        gpu_names=("H100 SXM",),
+        min_vram_gb=78.0,
+        min_disk_gb=250,
+        max_dph=14.00,
+        min_inet_down=300.0,
+        min_reliability=0.98,
+        min_cuda=12.1,
+    ),
 }
 
 
@@ -381,6 +391,20 @@ def start_vast_instance(instance_id: int, api_key: str) -> bool:
     )
     logger.info("Sent START request to Vast.ai instance %d.", int(instance_id))
     return True
+
+
+def fix_remote_cuda_compat(info: VastInstanceInfo) -> None:
+    """Clear regenerated `/etc/ld.so.conf.d/*compat*.conf` shadowing host libcuda after Vast restart."""
+    guard_cmd = (
+        'if grep -rl "/compat" /etc/ld.so.conf.d/ >/dev/null 2>&1 '
+        "&& [ -f /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then "
+        'if ! python3 -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then '
+        "rm -f /etc/ld.so.conf.d/*compat*.conf 2>/dev/null || true; "
+        "sed -i '/\\/compat/d' /etc/ld.so.conf.d/*.conf 2>/dev/null || true; "
+        "ldconfig || true; "
+        "fi; fi"
+    )
+    subprocess.run([*_ssh_base_args(info), guard_cmd], check=False)
 
 
 def destroy_vast_instance(instance_id: int, api_key: str) -> bool:

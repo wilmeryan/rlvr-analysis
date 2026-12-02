@@ -381,6 +381,26 @@ def build_verl_command(
     ray_num_cpus = cfg.infra.get("ray_num_cpus")
     if ray_num_cpus is not None:
         verl_overrides["ray_kwargs.ray_init.num_cpus"] = int(ray_num_cpus)
+    # Verified zero-impact / mathematically identical throughput flags (opt-in per infra YAML):
+    # - layered_summon=True switches verl vLLM sleep_level=1 (stops 32 GB base-weight CPU round-trips).
+    # - use_dynamic_bsz=True packs variable-length rollouts; for Dr. GRPO seq-mean-token-sum-norm with
+    #   fixed loss_scale_factor=2048, B_mb cancels algebraically identically across micro-batches.
+    if cfg.infra.get("layered_summon") is not None:
+        verl_overrides["actor_rollout_ref.rollout.layered_summon"] = bool(cfg.infra.layered_summon)
+    if cfg.infra.get("use_dynamic_bsz") is not None:
+        verl_overrides["actor_rollout_ref.actor.use_dynamic_bsz"] = bool(cfg.infra.use_dynamic_bsz)
+    if cfg.infra.get("ppo_max_token_len_per_gpu") is not None:
+        verl_overrides["actor_rollout_ref.actor.ppo_max_token_len_per_gpu"] = int(
+            cfg.infra.ppo_max_token_len_per_gpu
+        )
+    if cfg.infra.get("log_prob_use_dynamic_bsz") is not None:
+        verl_overrides["actor_rollout_ref.rollout.log_prob_use_dynamic_bsz"] = bool(
+            cfg.infra.log_prob_use_dynamic_bsz
+        )
+    if cfg.infra.get("log_prob_max_token_len_per_gpu") is not None:
+        verl_overrides["actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu"] = int(
+            cfg.infra.log_prob_max_token_len_per_gpu
+        )
     cmd = [
         sys.executable,
         "-m",

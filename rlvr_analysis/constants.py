@@ -184,6 +184,7 @@ class VastPreset(StrEnumBase):
     DRYRUN = "dryrun"
     H100_1GPU = "h100_1gpu"
     H100_2GPU = "h100_2gpu"
+    H100_4GPU = "h100_4gpu"
 
 
 class PlotSeries(StrEnumBase):
