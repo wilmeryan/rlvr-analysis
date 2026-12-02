@@ -321,3 +321,21 @@ def test_cli_dry_run_never_creates_experiment_run_dir(tmp_path) -> None:
             text=True,
         )
         assert not forbidden_dir.exists(), f"Dry run created ghost run dir: {forbidden_dir}"
+
+
+def test_h100_infra_presets_forward_verified_throughput_flags(compose_cfg, tmp_path) -> None:
+    """H100 infra presets opt into layered_summon + dynamic micro-batching; gpu_24gb stays fixed."""
+    for infra_name, expected_gpus in (("h100_1gpu", 1), ("h100_2gpu", 2), ("h100_4gpu", 4)):
+        cfg = compose_cfg("+exp=post1_kk_r32", f"infra={infra_name}")
+        cmd, _ = build_verl_command(cfg, tmp_path)
+        assert f"trainer.n_gpus_per_node={expected_gpus}" in cmd
+        assert "actor_rollout_ref.rollout.layered_summon=True" in cmd
+        assert "actor_rollout_ref.actor.use_dynamic_bsz=True" in cmd
+        assert "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=24576" in cmd
+        assert "actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True" in cmd
+        assert "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=32768" in cmd
+
+    cfg_24 = compose_cfg("+exp=smoke_e2e", "infra=gpu_24gb")
+    cmd_24, _ = build_verl_command(cfg_24, tmp_path)
+    assert not any(arg.startswith("actor_rollout_ref.rollout.layered_summon=") for arg in cmd_24)
+    assert not any(arg.startswith("actor_rollout_ref.actor.use_dynamic_bsz=") for arg in cmd_24)

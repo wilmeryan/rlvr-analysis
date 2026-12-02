@@ -1344,13 +1344,14 @@ def vast_start(
     ] = 300,
 ) -> None:
     """Resume a stopped Vast.ai instance."""
-    from rlvr_analysis.ops import start_vast_instance, wait_for_vast_ssh
+    from rlvr_analysis.ops import fix_remote_cuda_compat, start_vast_instance, wait_for_vast_ssh
 
     settings, api_key = _require_vast_api_key()
     eff_id = _resolve_vast_instance_id(instance_id, settings)
     start_vast_instance(eff_id, api_key)
     if wait:
         info = wait_for_vast_ssh(eff_id, api_key, timeout_sec=float(wait_timeout_sec))
+        fix_remote_cuda_compat(info)
         typer.echo(f"Instance {eff_id} ready: ssh -p {info.ssh_port} {info.ssh_target}")
     else:
         typer.echo(f"Sent START to Vast.ai instance {eff_id}.")

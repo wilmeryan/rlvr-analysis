@@ -303,3 +303,20 @@ def test_cli_tmux_quotes_commands_with_single_quotes_and_semicolons(
     # Command is shell-quoted safely for bash -lc and grouped so both commands tee to the log
     assert launch[-1].startswith("bash -lc ")
     assert "{ echo" in launch[-1]
+
+
+def test_h100_4gpu_preset_and_cuda_compat_restart_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = ops.VAST_PRESETS[ops.VastPreset.H100_4GPU]
+    assert spec.num_gpus == 4
+    assert spec.gpu_names == ("H100 SXM",)
+    assert spec.min_reliability >= 0.98
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(ops.subprocess, "run", lambda cmd, **kw: recorded.append(list(cmd)))
+    info = ops.VastInstanceInfo(
+        instance_id=42, status="running", ssh_host="ssh5.vast.ai", ssh_port=13446
+    )
+    ops.fix_remote_cuda_compat(info)
+    assert len(recorded) == 1
+    assert "ldconfig" in recorded[0][-1]
+    assert "/compat" in recorded[0][-1]

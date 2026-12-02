@@ -8,6 +8,11 @@ log_prob_micro_batch_size_per_gpu: 8
 param_offload: false
 optimizer_offload: false
 gradient_checkpointing: true
+layered_summon: true
+use_dynamic_bsz: true
+ppo_max_token_len_per_gpu: 24576
+log_prob_use_dynamic_bsz: true
+log_prob_max_token_len_per_gpu: 32768
 resume_mode: auto
 dataloader_num_workers: 2
 rollout_agent_num_workers: 2
