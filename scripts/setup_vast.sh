@@ -76,6 +76,24 @@ if python3 -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('v
   python3 -m pip install --no-deps "${VERL_PIP_SPEC}"
 fi
 
+# verl 0.7.1's vLLM fallback `MaxLoRARanks = Literal[1, 8, ...]` rejects r=1 on vLLM 0.11.0,
+# whose LoRAConfig validator requires max_lora_rank in (8, 16, 32, 64, ...). Clamping the
+# vLLM buffer cap to >= 8 keeps the actual trained/served PEFT adapter strictly r=1.
+python3 - <<'PY'
+import importlib.util
+from pathlib import Path
+if importlib.util.find_spec("verl") and importlib.util.find_spec("vllm"):
+    import verl
+    utils_path = Path(verl.__file__).parent / "workers/rollout/vllm_rollout/utils.py"
+    if utils_path.exists():
+        txt = utils_path.read_text(encoding="utf-8")
+        old = "MaxLoRARanks = Literal[1, 8, 16, 32, 64, 128, 256, 320, 512]"
+        new = "MaxLoRARanks = Literal[8, 16, 32, 64, 128, 256, 320, 512]"
+        if old in txt:
+            utils_path.write_text(txt.replace(old, new, 1), encoding="utf-8")
+            print(f"  [FIX] Patched verl vLLM MaxLoRARanks fallback (>=8) in {utils_path}")
+PY
+
 echo "=== Verifying Core Runtime Imports ==="
 python3 - <<'PY'
 import importlib
