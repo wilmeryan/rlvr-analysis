@@ -1228,10 +1228,38 @@ def test_sweep_manifest_cli_overrides_and_blank_env_fallbacks(
 
     from rlvr_analysis.cli import hydra_override
     from rlvr_analysis.config import EnvSettings, is_null_like, optional_path
-    from rlvr_analysis.constants import DEFAULT_SWEEP_FILE, SweepPhase, TaskName
+    from rlvr_analysis.constants import SweepPhase, TaskName
     from rlvr_analysis.schemas import SweepEntry
 
-    manifest = yaml.safe_load(DEFAULT_SWEEP_FILE.read_text(encoding="utf-8"))
+    sweep_path = tmp_path / "sweep.yaml"
+    sweep_path.write_text(
+        yaml.safe_dump(
+            {
+                SweepPhase.KILLSWITCH.value: [
+                    {"exp": "killswitch_kk", "seed": 1, "overrides": []},
+                    {"exp": "killswitch_math", "seed": 1, "overrides": []},
+                ],
+                SweepPhase.LR_SWEEP.value: [
+                    {
+                        "exp": "post1_kk_r32",
+                        "seed": 1,
+                        "overrides": ["algo.lr=1e-4", "exp_name=lr_kk_r32_1e4"],
+                    },
+                    {
+                        "exp": "post1_kk_r1",
+                        "seed": 1,
+                        "overrides": ["algo.lr=3e-5", "exp_name=lr_kk_r1_3e5"],
+                    },
+                ],
+                SweepPhase.MATRIX.value: [
+                    {"exp": "post1_math_r32", "seed": 1, "overrides": []},
+                    {"exp": "post1_kk_r1", "seed": 2, "overrides": []},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = yaml.safe_load(sweep_path.read_text(encoding="utf-8"))
     for phase in SweepPhase:
         entries = TypeAdapter(list[SweepEntry]).validate_python(manifest[phase.value])
         assert entries

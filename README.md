@@ -82,7 +82,6 @@ rlvr_analysis/
   eval/           # Batched vLLM evaluation, pass@k sampling, and failure-mode tagging
   autopsy/        # Offline rollout diffing and LoRA checkpoint trajectory analysis
   plots/          # Figure generation scripts
-experiments/      # Declarative sweep manifests and exploratory notebooks
 scripts/          # Vast.ai bootstrap (`setup_vast.sh`) and thin shell wrappers
 tests/            # CPU test suite (config invariants, verifiers, IO, Vast ops, tiny-model train)
 ```
@@ -114,7 +113,6 @@ uv run rlvr watch --instance-id <id> --auto-stop-on-done
 
 ```bash
 cp .env.example .env                    # Fill credentials & CACHE_ROOT; verify via `uv run rlvr env`
-cp EXPERIMENTS.md.example EXPERIMENTS.md
 
 make setup                              # Verify GPU/disk, install package, auth W&B + HF Hub
 make data                               # Build deterministic Parquet datasets
