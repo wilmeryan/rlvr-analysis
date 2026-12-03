@@ -314,7 +314,7 @@ def test_h100_4gpu_preset_and_cuda_compat_restart_guard(monkeypatch: pytest.Monk
     recorded: list[list[str]] = []
     monkeypatch.setattr(ops.subprocess, "run", lambda cmd, **kw: recorded.append(list(cmd)))
     info = ops.VastInstanceInfo(
-        instance_id=42, status="running", ssh_host="ssh5.vast.ai", ssh_port=13446
+        instance_id=42, status="running", ssh_host="ssh5.vast.ai", ssh_port=22022
     )
     ops.fix_remote_cuda_compat(info)
     assert len(recorded) == 1
