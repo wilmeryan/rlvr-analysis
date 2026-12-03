@@ -2,7 +2,7 @@
 
 This repository houses the reusable RLVR training, evaluation, rollout-autopsy, and causal model-diffing pipeline for the **Switch vs. Skill in RLVR** blog series (Posts 1–3).
 
-> **Local scratchpad & live ops state:** Read `EXPERIMENTS.md` in the repo root (gitignored; see `EXPERIMENTS.md.example`) for active Vast.ai host info, current W&B / HF run links, live spend tracking, and scratch hypotheses. Never commit `EXPERIMENTS.md` or `.env`.
+> **Local scratchpad & live ops state:** Read `EXPERIMENTS.md` in the repo root (gitignored) for active Vast.ai host info, current W&B / HF run links, live spend tracking, and scratch hypotheses. Never commit `EXPERIMENTS.md` or `.env`.
 
 ---
 
