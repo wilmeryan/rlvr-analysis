@@ -258,12 +258,31 @@ def init_lora(
     rank: Annotated[
         RankTarget, typer.Option("--rank", "-r", help="LoRA rank to initialize")
     ] = RankTarget.ALL,
+    exp: Annotated[
+        str | None,
+        typer.Option(
+            "--exp", "-e", help="Optional configs/exp/ preset (e.g. post2_kk_r1_pglora0p1)"
+        ),
+    ] = None,
+    override: Annotated[
+        list[str] | None,
+        typer.Option("--override", "-o", help="Extra Hydra override"),
+    ] = None,
 ) -> None:
     """Create deterministic Step-0 A_0 PEFT adapters (explicitly excluding lm_head)."""
+    extra = list(override or [])
+    has_exp_override = exp is not None or any(o.lstrip("+").startswith("exp=") for o in extra)
+    if has_exp_override:
+        exp_args = [hydra_override("+exp", exp)] if exp is not None else []
+        _run_module(
+            PipelineModule.INIT_LORA,
+            [*_hydra_aux_args("init_lora"), *exp_args, *extra],
+        )
+        return
     for r_cfg in _lora_presets(rank, (LoraPreset.R1, LoraPreset.R32)):
         _run_module(
             PipelineModule.INIT_LORA,
-            [*_hydra_aux_args("init_lora"), hydra_override("lora", r_cfg)],
+            [*_hydra_aux_args("init_lora"), hydra_override("lora", r_cfg), *extra],
         )
 
 
@@ -351,7 +370,7 @@ def eval_ckpt(
         str | None,
         typer.Option(
             "--lora-mask",
-            help="Surgical LoRA knockout (drop_attn | drop_mlp | drop_layers:L1-L2 | keep_layers:L1-L2)",
+            help="Surgical LoRA knockout (drop_attn | drop_mlp | a0_only | da_only | drop_layers:L1-L2 | keep_layers:L1-L2)",
         ),
     ] = None,
     override: Annotated[

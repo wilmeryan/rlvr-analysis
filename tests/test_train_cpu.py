@@ -211,6 +211,108 @@ def test_init_lora_refuses_forbidden_targets(run_entrypoint: Callable[..., DictC
     assert not Path("artifacts").exists()
 
 
+def test_init_lora_a0_scale_and_pglora_svd_subspace(
+    init_adapter_dir: Path, run_entrypoint: Callable[..., DictConfig]
+) -> None:
+    import math
+
+    base_tensors = _lora_tensors(init_adapter_dir)
+
+    # 1. Attenuated Kaiming (a0_scale=0.1): identical seed direction, 10x smaller amplitude, B_0 = 0
+    atten_cfg = run_entrypoint(
+        init_lora,
+        "lora.a0_scale=0.1",
+        "lora.init_adapter_dir=artifacts/init_adapters/r4_atten0p1_seed42",
+    )
+    atten_dir = Path(atten_cfg.lora.init_adapter_dir)
+    atten_meta = read_json(AdapterPaths(root=atten_dir).init_meta_file)
+    assert atten_meta["a0_scale"] == 0.1
+    assert "init_mode" not in atten_meta
+
+    atten_tensors = _lora_tensors(atten_dir)
+    for k, arr in atten_tensors.items():
+        if ".lora_B." in k:
+            assert not arr.any()
+        else:
+            np.testing.assert_allclose(arr, 0.1 * base_tensors[k], rtol=2e-2, atol=5e-4)
+
+    # 2. Step-0 PG-LoRA SVD (init_mode=pglora, a0_scale=0.1): r=1 is exact Row 0 of r=4
+    pg_rollouts = Path("artifacts/init_adapters/step0_pg_rollouts.jsonl")
+    pg_rows = [
+        {
+            "prompt": render_prompt(q, task="kk", template="qwen_math"),
+            "completion": comp,
+            "score": float(idx == 0),
+            "stop_reason": "stop",
+        }
+        for q in QUESTIONS[:2]
+        for idx, comp in enumerate(COMPLETIONS)
+    ]
+    write_jsonl(pg_rollouts, pg_rows)
+
+    pg_r1_cfg = run_entrypoint(
+        init_lora,
+        "lora.rank=1",
+        "lora.init_mode=pglora",
+        "lora.a0_scale=0.1",
+        f"lora.pg_rollouts_file={pg_rollouts}",
+        "lora.init_adapter_dir=artifacts/init_adapters/r1_pglora0p1_seed42",
+    )
+    pg_r4_cfg = run_entrypoint(
+        init_lora,
+        f"lora.rank={RANK}",
+        "lora.init_mode=pglora",
+        "lora.a0_scale=0.1",
+        f"lora.pg_rollouts_file={pg_rollouts}",
+        "lora.init_adapter_dir=artifacts/init_adapters/r4_pglora0p1_seed42",
+    )
+    pg_r1_dir = Path(pg_r1_cfg.lora.init_adapter_dir)
+    pg_r4_dir = Path(pg_r4_cfg.lora.init_adapter_dir)
+    pg_meta = read_json(AdapterPaths(root=pg_r4_dir).init_meta_file)
+    assert pg_meta["init_mode"] == "pglora"
+    assert pg_meta["a0_scale"] == 0.1
+
+    t_r1 = _lora_tensors(pg_r1_dir)
+    t_r4 = _lora_tensors(pg_r4_dir)
+    expected_row_norm = 0.1 * math.sqrt(1.0 / 3.0)
+    for k, arr4 in t_r4.items():
+        if ".lora_B." in k:
+            assert not arr4.any()
+            assert not t_r1[k].any()
+        else:
+            # Row 0 of r=4 PG-SVD adapter matches r=1 PG-SVD adapter identically in BF16
+            np.testing.assert_array_equal(t_r1[k][0], arr4[0])
+            row_norms = np.linalg.norm(arr4, axis=1)
+            np.testing.assert_allclose(row_norms, expected_row_norm, rtol=2e-2, atol=5e-4)
+            gram = (arr4 @ arr4.T) / (expected_row_norm**2)
+            np.testing.assert_allclose(gram, np.eye(RANK), atol=3e-2)
+
+    # 3. Zero-variance rollout batch fails loudly
+    zero_var_file = Path("artifacts/init_adapters/zero_var.jsonl")
+    write_jsonl(
+        zero_var_file,
+        [
+            {
+                "prompt": render_prompt(QUESTIONS[0], task="kk", template="qwen_math"),
+                "completion": COMPLETIONS[0],
+                "score": 0.0,
+            },
+            {
+                "prompt": render_prompt(QUESTIONS[0], task="kk", template="qwen_math"),
+                "completion": COMPLETIONS[1],
+                "score": 0.0,
+            },
+        ],
+    )
+    with pytest.raises(ValueError, match="0 non-zero-advantage examples"):
+        run_entrypoint(
+            init_lora,
+            "lora.init_mode=pglora",
+            f"lora.pg_rollouts_file={zero_var_file}",
+            "lora.init_adapter_dir=artifacts/init_adapters/should_fail",
+        )
+
+
 # ---------------------------------------------------------------------------
 # run_sft_replay: MLE replay over archived rollouts
 # ---------------------------------------------------------------------------

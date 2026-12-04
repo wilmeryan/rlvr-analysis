@@ -2,6 +2,9 @@ rank: 32
 alpha: 32
 dropout: 0.0
 init_seed: 42
+init_mode: kaiming
+a0_scale: 1.0
+pg_rollouts_file: null
 merge: false
 # Explicitly exclude lm_head so W_U stays frozen for Post 2 logit lens
 target_modules:

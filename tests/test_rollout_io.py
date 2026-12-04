@@ -379,3 +379,84 @@ def test_metrics_group_fractions_and_step_resolution(tmp_path: Path) -> None:
     # Per-token logprobs must never be aggregated into (or required by) metrics rows
     assert not any("logprob" in key for row in (first, second) for key in row)
     assert build_rollout_metrics_jsonl(tmp_path / "missing", out) == 0
+
+
+def test_create_masked_lora_adapter_a0_only_and_da_only(tmp_path: Path) -> None:
+    import numpy as np
+
+    from rlvr_analysis.train.telemetry import (
+        create_masked_lora_adapter,
+        load_safetensors_as_fp32,
+        save_safetensors_numpy,
+    )
+
+    ckpts = tmp_path / "runs" / "demo_run" / "checkpoints"
+    step0 = ckpts / "step_0"
+    step200 = ckpts / "step_200"
+    cfg_json = {"r": 2, "lora_alpha": 32, "target_modules": ["q_proj", "down_proj"]}
+
+    a0_q = np.array([[0.5, -0.25, 0.125, 0.75], [-0.5, 0.25, 0.5, -0.125]], dtype=np.float32)
+    da_q = np.array([[0.125, 0.25, -0.25, 0.0], [0.25, -0.125, 0.125, 0.5]], dtype=np.float32)
+    bt_q = np.array([[1.0, -0.5], [0.25, 0.75], [-0.5, 0.25], [0.5, 1.0]], dtype=np.float32)
+
+    a0_d = np.array([[0.25, -0.5, 0.5, 0.125], [0.75, 0.125, -0.25, 0.25]], dtype=np.float32)
+    da_d = np.array([[-0.125, 0.5, -0.25, 0.25], [0.125, -0.25, 0.5, -0.125]], dtype=np.float32)
+    bt_d = np.array([[-0.5, 1.0], [0.75, -0.25], [0.25, 0.5], [1.0, -0.5]], dtype=np.float32)
+
+    p_q = "base_model.model.model.layers.12.self_attn.q_proj"
+    p_d = "base_model.model.model.layers.12.mlp.down_proj"
+
+    for d, tensors in (
+        (
+            step0,
+            {
+                f"{p_q}.lora_A.weight": a0_q,
+                f"{p_q}.lora_B.weight": np.zeros_like(bt_q),
+                f"{p_d}.lora_A.weight": a0_d,
+                f"{p_d}.lora_B.weight": np.zeros_like(bt_d),
+            },
+        ),
+        (
+            step200,
+            {
+                f"{p_q}.lora_A.weight": a0_q + da_q,
+                f"{p_q}.lora_B.weight": bt_q,
+                f"{p_d}.lora_A.weight": a0_d + da_d,
+                f"{p_d}.lora_B.weight": bt_d,
+            },
+        ),
+    ):
+        d.mkdir(parents=True)
+        write_json(d / "adapter_config.json", cfg_json)
+        save_safetensors_numpy(tensors, d / "adapter_model.safetensors")
+
+    out_a0 = tmp_path / "masked_a0"
+    out_da = tmp_path / "masked_da"
+    sum_a0 = create_masked_lora_adapter(step200, out_a0, "a0_only")
+    sum_da = create_masked_lora_adapter(step200, out_da, "da_only")
+    assert sum_a0 == LoraMaskSummary(kept_modules=2, zeroed_modules=0)
+    assert sum_da == LoraMaskSummary(kept_modules=2, zeroed_modules=0)
+
+    t_full = load_safetensors_as_fp32(step200 / "adapter_model.safetensors")
+    t_a0 = load_safetensors_as_fp32(out_a0 / "adapter_model.safetensors")
+    t_da = load_safetensors_as_fp32(out_da / "adapter_model.safetensors")
+
+    for p, exp_a0, exp_da, exp_b in ((p_q, a0_q, da_q, bt_q), (p_d, a0_d, da_d, bt_d)):
+        np.testing.assert_allclose(t_a0[f"{p}.lora_A.weight"], exp_a0, atol=1e-6)
+        np.testing.assert_allclose(t_da[f"{p}.lora_A.weight"], exp_da, atol=1e-6)
+        np.testing.assert_allclose(t_a0[f"{p}.lora_B.weight"], exp_b, atol=1e-6)
+        np.testing.assert_allclose(t_da[f"{p}.lora_B.weight"], exp_b, atol=1e-6)
+        dw_sum = (
+            t_a0[f"{p}.lora_B.weight"] @ t_a0[f"{p}.lora_A.weight"]
+            + t_da[f"{p}.lora_B.weight"] @ t_da[f"{p}.lora_A.weight"]
+        )
+        dw_full = t_full[f"{p}.lora_B.weight"] @ t_full[f"{p}.lora_A.weight"]
+        np.testing.assert_allclose(dw_sum, dw_full, atol=1e-5)
+
+    # Missing sibling step_0 fails loudly rather than silently returning unmasked weights.
+    orphan = tmp_path / "orphan_ckpt"
+    orphan.mkdir()
+    write_json(orphan / "adapter_config.json", cfg_json)
+    save_safetensors_numpy(t_full, orphan / "adapter_model.safetensors")
+    with pytest.raises(FileNotFoundError, match="step_0"):
+        create_masked_lora_adapter(orphan, tmp_path / "fail_out", "da_only")

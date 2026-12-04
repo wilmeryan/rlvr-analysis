@@ -214,12 +214,14 @@ class AdapterConfig(BaseModel):
         return self.lora_alpha / max(self.r, 1)
 
 
-class InitAdapterMeta(Record):
+class InitAdapterMeta(SparseRecord):
     model: str
     rank: int
     alpha: int
     init_seed: int
     target_modules: list[str]
+    init_mode: str | None = None
+    a0_scale: Rounded6 | None = None
 
 
 class LoraModuleStats(Record):

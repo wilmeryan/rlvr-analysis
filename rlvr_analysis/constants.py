@@ -70,6 +70,13 @@ class LoraMaskKind(StrEnumBase):
     DROP_MLP = "drop_mlp"
     DROP_LAYERS = "drop_layers"
     KEEP_LAYERS = "keep_layers"
+    A0_ONLY = "a0_only"
+    DA_ONLY = "da_only"
+
+
+class LoraInitMode(StrEnumBase):
+    KAIMING = "kaiming"
+    PGLORA = "pglora"
 
 
 class LayerBand(StrEnumBase):

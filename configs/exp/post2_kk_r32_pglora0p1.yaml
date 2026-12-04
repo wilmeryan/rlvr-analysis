@@ -1,0 +1,21 @@
+# @package _global_
+defaults:
+  - override /task: kk
+  - override /lora: r32
+  - override /algo: dr_grpo
+
+post: post2
+exp_group: ${post}_${task.name}_r${lora.rank}_pglora0p1
+exp_name: ${exp_group}_s${seed}
+
+lora:
+  init_mode: pglora
+  a0_scale: 0.1
+  pg_rollouts_file: ${artifacts_root}/init_adapters/step0_pg_rollouts_${task.name}_s1.jsonl
+  init_adapter_dir: ${artifacts_root}/init_adapters/r${lora.rank}_pglora0p1_seed${lora.init_seed}
+
+task:
+  total_steps: 250
+  eval_freq: 25
+  save_freq: 10
+  milestone_steps: [0, 10, 20, 50, 80, 100, 150, 170, 180, 200, 220, 250]

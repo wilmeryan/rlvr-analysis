@@ -672,23 +672,65 @@ def _parse_layer_range(spec: str) -> tuple[int, int]:
     return lo, hi
 
 
+def _resolve_sibling_step0_dir(src_adapter_dir: Path) -> Path:
+    """Locate the sibling `step_0` PEFT adapter directory for `a0_only` / `da_only` surgery."""
+    candidates = [
+        src_adapter_dir.parent / "step_0",
+        *(parent / "step_0" for parent in list(src_adapter_dir.parents)[:3]),
+    ]
+    for cand in candidates:
+        if AdapterPaths(root=cand).has_weights():
+            return cand
+    raise FileNotFoundError(
+        f"Could not find sibling step_0 adapter for '{src_adapter_dir}' (searched {candidates})."
+    )
+
+
 def create_masked_lora_adapter(
     src_adapter_dir: Path,
     dst_adapter_dir: Path,
     mask_spec: str,
 ) -> LoraMaskSummary:
-    """Write a surgical knockout copy of a PEFT adapter with selected `lora_B` matrices zeroed."""
+    """Write a surgical knockout or A_0/ΔA decomposition copy of a PEFT adapter."""
     spec = mask_spec.strip().lower()
     is_keep_layers = spec.startswith(LoraMaskKind.KEEP_LAYERS + _LAYER_RANGE_SEP)
+    is_a_decomp = spec in (LoraMaskKind.A0_ONLY, LoraMaskKind.DA_ONLY)
     layer_range: tuple[int, int] | None = None
     if spec.startswith(LoraMaskKind.DROP_LAYERS + _LAYER_RANGE_SEP) or is_keep_layers:
         layer_range = _parse_layer_range(spec)
-    elif spec not in (LoraMaskKind.DROP_ATTN, LoraMaskKind.DROP_MLP):
+    elif not is_a_decomp and spec not in (LoraMaskKind.DROP_ATTN, LoraMaskKind.DROP_MLP):
         raise ValueError(
             f"Unsupported lora_mask '{mask_spec}'. Expected '{LoraMaskKind.DROP_ATTN}', "
-            f"'{LoraMaskKind.DROP_MLP}', '{LoraMaskKind.DROP_LAYERS}:L1-L2', "
-            f"or '{LoraMaskKind.KEEP_LAYERS}:L1-L2'."
+            f"'{LoraMaskKind.DROP_MLP}', '{LoraMaskKind.A0_ONLY}', '{LoraMaskKind.DA_ONLY}', "
+            f"'{LoraMaskKind.DROP_LAYERS}:L1-L2', or '{LoraMaskKind.KEEP_LAYERS}:L1-L2'."
         )
+
+    src, dst = AdapterPaths(root=src_adapter_dir), AdapterPaths(root=dst_adapter_dir)
+    tensors = load_safetensors_as_fp32(src.weights_file)
+
+    if is_a_decomp:
+        step0_dir = _resolve_sibling_step0_dir(src_adapter_dir)
+        step0_tensors = load_safetensors_as_fp32(AdapterPaths(root=step0_dir).weights_file)
+        out_decomp: dict[str, np.ndarray] = {}
+        kept_a = 0
+        for key, arr in tensors.items():
+            m = _LORA_KEY_RE.match(key)
+            if m and m.group("ab") == LoraMatrix.A:
+                if key not in step0_tensors:
+                    raise KeyError(f"Missing step_0 tensor '{key}' in {step0_dir}")
+                a0 = step0_tensors[key]
+                out_decomp[key] = (
+                    a0.astype(np.float32, copy=True)
+                    if spec == LoraMaskKind.A0_ONLY
+                    else (arr - a0).astype(np.float32)
+                )
+                kept_a += 1
+            else:
+                out_decomp[key] = arr
+        dst.root.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src.config_file, dst.config_file)
+        save_safetensors_numpy(out_decomp, dst.weights_file, dtype=SafetensorsDtype.BF16)
+        return LoraMaskSummary(kept_modules=kept_a, zeroed_modules=0)
 
     def _should_zero(layer: int, module: str) -> bool:
         if spec == LoraMaskKind.DROP_ATTN:
@@ -700,8 +742,6 @@ def create_masked_lora_adapter(
         in_range = lo <= layer <= hi
         return (not in_range) if is_keep_layers else in_range
 
-    src, dst = AdapterPaths(root=src_adapter_dir), AdapterPaths(root=dst_adapter_dir)
-    tensors = load_safetensors_as_fp32(src.weights_file)
     out_tensors: dict[str, np.ndarray] = {}
     kept, zeroed = 0, 0
 

@@ -339,3 +339,44 @@ def test_h100_infra_presets_forward_verified_throughput_flags(compose_cfg, tmp_p
     cmd_24, _ = build_verl_command(cfg_24, tmp_path)
     assert not any(arg.startswith("actor_rollout_ref.rollout.layered_summon=") for arg in cmd_24)
     assert not any(arg.startswith("actor_rollout_ref.actor.use_dynamic_bsz=") for arg in cmd_24)
+
+
+def test_post2_init_ablation_presets_and_sweep_manifest(compose_cfg) -> None:
+    """Post-2 A_0 init ablation presets isolate adapter dirs from Post-1 while sharing PG rollouts."""
+    from pydantic import TypeAdapter
+
+    from rlvr_analysis.constants import LoraInitMode
+    from rlvr_analysis.schemas import SweepEntry
+
+    post1_dirs = {
+        str(compose_cfg(f"+exp={e}").lora.init_adapter_dir) for e in ("post1_kk_r1", "post1_kk_r32")
+    }
+    post2_exps = (
+        ("post2_kk_r1_atten0p1", 1, LoraInitMode.KAIMING),
+        ("post2_kk_r32_atten0p1", 32, LoraInitMode.KAIMING),
+        ("post2_kk_r1_pglora0p1", 1, LoraInitMode.PGLORA),
+        ("post2_kk_r32_pglora0p1", 32, LoraInitMode.PGLORA),
+    )
+    seen_dirs: set[str] = set()
+    pg_files: set[str] = set()
+    for exp_name, expected_rank, expected_mode in post2_exps:
+        cfg = compose_cfg(f"+exp={exp_name}")
+        assert cfg.post == "post2"
+        assert int(cfg.lora.rank) == expected_rank
+        assert LoraInitMode(cfg.lora.init_mode) is expected_mode
+        assert float(cfg.lora.a0_scale) == pytest.approx(0.1)
+        assert int(cfg.task.total_steps) == 250
+        adapter_dir = str(cfg.lora.init_adapter_dir)
+        assert adapter_dir not in post1_dirs
+        assert adapter_dir not in seen_dirs
+        seen_dirs.add(adapter_dir)
+        if expected_mode is LoraInitMode.PGLORA:
+            pg_files.add(str(cfg.lora.pg_rollouts_file))
+
+    # Both r=1 and r=32 PG-LoRA presets share one deterministic Step-0 rollout file.
+    assert pg_files == {"artifacts/init_adapters/step0_pg_rollouts_kk_s1.jsonl"}
+
+    entries = TypeAdapter(list[SweepEntry]).validate_python(
+        [{"exp": e, "seed": 1, "overrides": []} for e, _, _ in post2_exps]
+    )
+    assert [e.exp_name for e in entries] == [f"{e}_s1" for e, _, _ in post2_exps]
