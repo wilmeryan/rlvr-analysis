@@ -17,6 +17,7 @@ dry_run: false
 
 eval:
   adapter_path: null
+  tag: null
   lora_mask: null
   val_file: null
   max_tokens: null

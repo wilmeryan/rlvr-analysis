@@ -46,6 +46,7 @@ from rlvr_analysis.constants import (
     TOKENIZER_CONFIG_FILENAME,
     UNTRACKED_GIT_SHA,
     VERIFIER_FILE,
+    VERL_FULLFT_LOAD_FORMAT,
     VERL_LORA_LOAD_FORMAT,
     VERL_RESUME_MODE_AUTO,
     VERL_ROLLOUT_ENGINE,
@@ -256,9 +257,13 @@ def assert_dr_grpo_invariants(cfg: DictConfig) -> None:
         )
     if bool(cfg.algo.use_kl_loss) or float(cfg.algo.kl_loss_coef) != 0.0:
         raise ValueError("Dr. GRPO invariant violated: use_kl_loss must be False (beta=0.0).")
-    if bool(cfg.lora.merge):
-        raise ValueError("verl LoRA invariant violated: lora.merge must be False.")
-    validate_lora_targets(list(cfg.lora.target_modules))
+    lora_rank = int(cfg.lora.rank)
+    if lora_rank < 0:
+        raise ValueError(f"lora.rank must be >= 0 (0 for Full-FT), got {lora_rank}.")
+    if lora_rank > 0:
+        if bool(cfg.lora.merge):
+            raise ValueError("verl LoRA invariant violated: lora.merge must be False.")
+        validate_lora_targets(list(cfg.lora.target_modules))
 
 
 def get_or_create_wandb_id(run_dir: Path | RunPaths) -> str:
@@ -317,9 +322,25 @@ def build_verl_command(
         str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
     )
 
+    is_full_ft = int(cfg.lora.rank) == 0
     target_modules_str = "[" + ",".join(str(m) for m in cfg.lora.target_modules) + "]"
     use_wandb = bool(cfg.logging.use_wandb)
     wandb_project, wandb_entity = settings.resolve_wandb_target(cfg.logging)
+
+    model_overrides: dict[str, Any] = {
+        "actor_rollout_ref.model.path": effective_model_path,
+        "actor_rollout_ref.model.lora_rank": cfg.lora.rank,
+        "actor_rollout_ref.rollout.load_format": (
+            VERL_FULLFT_LOAD_FORMAT if is_full_ft else VERL_LORA_LOAD_FORMAT
+        ),
+        "actor_rollout_ref.model.enable_gradient_checkpointing": cfg.infra.gradient_checkpointing,
+    }
+    if not is_full_ft:
+        # FSDP loads deterministic Step-0 A_0 offline adapter unmerged; load_format=safetensors
+        # is required for vLLM LoRA sync. Note: `model.lora.merge` is Megatron-only in verl.
+        model_overrides["actor_rollout_ref.model.lora_alpha"] = cfg.lora.alpha
+        model_overrides["actor_rollout_ref.model.target_modules"] = target_modules_str
+        model_overrides["actor_rollout_ref.model.lora_adapter_path"] = cfg.lora.init_adapter_dir
 
     verl_overrides: dict[str, Any] = {
         # Data
@@ -331,15 +352,8 @@ def build_verl_command(
         "data.truncation": "error",
         "data.seed": cfg.seed,
         "data.dataloader_num_workers": int(cfg.infra.get("dataloader_num_workers", 2)),
-        # Model & LoRA (FSDP loads deterministic Step-0 A_0 offline adapter unmerged; load_format=safetensors
-        # is required for vLLM LoRA sync. Note: `model.lora.merge` is Megatron-only in verl and invalid in FSDP.)
-        "actor_rollout_ref.model.path": effective_model_path,
-        "actor_rollout_ref.model.lora_rank": cfg.lora.rank,
-        "actor_rollout_ref.model.lora_alpha": cfg.lora.alpha,
-        "actor_rollout_ref.model.target_modules": target_modules_str,
-        "actor_rollout_ref.model.lora_adapter_path": cfg.lora.init_adapter_dir,
-        "actor_rollout_ref.rollout.load_format": VERL_LORA_LOAD_FORMAT,
-        "actor_rollout_ref.model.enable_gradient_checkpointing": cfg.infra.gradient_checkpointing,
+        # Model & LoRA / Full-FT
+        **model_overrides,
         # Algorithm, optimizer & rollout sampling (`cfg.algo`)
         **_build_algo_verl_overrides(cfg.algo),
         # Infra micro-batching, offloading & vLLM engine
@@ -385,8 +399,14 @@ def build_verl_command(
     # - layered_summon=True switches verl vLLM sleep_level=1 (stops 32 GB base-weight CPU round-trips).
     # - use_dynamic_bsz=True packs variable-length rollouts; for Dr. GRPO seq-mean-token-sum-norm with
     #   fixed loss_scale_factor=2048, B_mb cancels algebraically identically across micro-batches.
-    if cfg.infra.get("layered_summon") is not None:
+    if is_full_ft:
+        verl_overrides["actor_rollout_ref.rollout.layered_summon"] = False
+    elif cfg.infra.get("layered_summon") is not None:
         verl_overrides["actor_rollout_ref.rollout.layered_summon"] = bool(cfg.infra.layered_summon)
+    ckpt_save_contents = cfg.infra.get("checkpoint_save_contents")
+    if ckpt_save_contents is not None:
+        contents_str = "[" + ",".join(str(c) for c in ckpt_save_contents) + "]"
+        verl_overrides["actor_rollout_ref.actor.checkpoint.save_contents"] = contents_str
     if cfg.infra.get("use_dynamic_bsz") is not None:
         verl_overrides["actor_rollout_ref.actor.use_dynamic_bsz"] = bool(cfg.infra.use_dynamic_bsz)
     if cfg.infra.get("ppo_max_token_len_per_gpu") is not None:
@@ -479,11 +499,14 @@ def _run_with_tee_and_watcher(
     last_synced_stats_size = (
         paths.lora_stats_file.stat().st_size if paths.lora_stats_file.exists() else 0
     )
+    last_synced_log_size = (
+        paths.train_log_file.stat().st_size if paths.train_log_file.exists() else 0
+    )
     stalled = False
     proc_holder: list[subprocess.Popen[str]] = []
 
     def _watcher() -> None:
-        nonlocal last_hf_sync_ts, last_synced_stats_size, stalled
+        nonlocal last_hf_sync_ts, last_synced_stats_size, last_synced_log_size, stalled
         while not stop_event.wait(poll_interval_sec):
             try:
                 archive_and_prune_checkpoints(
@@ -499,9 +522,15 @@ def _run_with_tee_and_watcher(
                 cur_stats_size = (
                     paths.lora_stats_file.stat().st_size if paths.lora_stats_file.exists() else 0
                 )
+                cur_log_size = (
+                    paths.train_log_file.stat().st_size if paths.train_log_file.exists() else 0
+                )
+                has_new_progress = cur_stats_size > last_synced_stats_size or (
+                    cur_stats_size == 0 and cur_log_size > last_synced_log_size
+                )
                 if (
                     sync_fn is not None
-                    and cur_stats_size > last_synced_stats_size
+                    and has_new_progress
                     and (now - last_hf_sync_ts) >= hf_sync_interval_sec
                 ):
                     build_rollout_metrics_jsonl(
@@ -512,6 +541,7 @@ def _run_with_tee_and_watcher(
                     )
                     sync_fn()
                     last_synced_stats_size = cur_stats_size
+                    last_synced_log_size = cur_log_size
                     last_hf_sync_ts = now
 
                 if (
@@ -689,13 +719,15 @@ def main(cfg: DictConfig) -> None:
     paths.git_commit_file.write_text(git_sha + "\n", encoding=TEXT_ENCODING)
     write_json(paths.runtime_versions_file, collect_runtime_versions())
 
-    init_adapter = Path(str(cfg.lora.init_adapter_dir))
-    if not AdapterPaths(root=init_adapter).has_weights():
-        raise FileNotFoundError(
-            f"Missing Step-0 A_0 adapter at {init_adapter}. Run `make init-lora` first."
-        )
-    if not paths.step0_dir.exists():
-        shutil.copytree(init_adapter, paths.step0_dir)
+    is_full_ft = int(cfg.lora.rank) == 0
+    if not is_full_ft:
+        init_adapter = Path(str(cfg.lora.init_adapter_dir))
+        if not AdapterPaths(root=init_adapter).has_weights():
+            raise FileNotFoundError(
+                f"Missing Step-0 A_0 adapter at {init_adapter}. Run `make init-lora` first."
+            )
+        if not paths.step0_dir.exists():
+            shutil.copytree(init_adapter, paths.step0_dir)
 
     wandb_run_id: str | None = None
     if bool(cfg.logging.use_wandb):

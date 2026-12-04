@@ -171,7 +171,8 @@ def main(cfg: DictConfig) -> None:
         if tmp_mask_ctx is not None:
             tmp_mask_ctx.cleanup()
 
-    tag = eval_adapter_tag(adapter_path)
+    tag_override = cfg.eval.get("tag")
+    tag = str(tag_override) if not is_null_like(tag_override) else eval_adapter_tag(adapter_path)
     out_paths = EvalRunPaths(
         root=ws.eval_run_dir(
             task=task,

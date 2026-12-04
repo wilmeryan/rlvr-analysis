@@ -1,0 +1,22 @@
+name: h100_4gpu_fullft
+nnodes: 1
+n_gpus_per_node: 4
+tensor_model_parallel_size: 1
+vllm_gpu_memory_utilization: 0.60
+ppo_micro_batch_size_per_gpu: 4
+log_prob_micro_batch_size_per_gpu: 8
+param_offload: true
+optimizer_offload: true
+gradient_checkpointing: true
+layered_summon: false
+use_dynamic_bsz: true
+ppo_max_token_len_per_gpu: 24576
+log_prob_use_dynamic_bsz: true
+log_prob_max_token_len_per_gpu: 32768
+checkpoint_save_contents:
+  - hf_model
+resume_mode: auto
+dataloader_num_workers: 2
+rollout_agent_num_workers: 2
+reward_num_workers: 2
+ray_num_cpus: 16

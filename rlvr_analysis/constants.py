@@ -302,14 +302,16 @@ JSONL_GZ_SUFFIX: Final[str] = JSONL_SUFFIX + GZIP_SUFFIX
 BASE_EVAL_TAG: Final[str] = "base"
 UNTRACKED_GIT_SHA: Final[str] = "untracked"
 
-# `verl` checkpoint layout: `<default_local_dir>/global_step_<k>/actor/lora_adapter/`
+# `verl` checkpoint layout: `<default_local_dir>/global_step_<k>/actor/{lora_adapter,huggingface}/`
 VERL_GLOBAL_STEP_PREFIX: Final[str] = "global_step_"
 VERL_ADAPTER_SUBDIR: Final[Path] = Path("actor") / "lora_adapter"
+VERL_HF_MODEL_SUBDIR: Final[Path] = Path("actor") / "huggingface"
 VERL_LATEST_CKPT_FILENAME: Final[str] = "latest_checkpointed_iteration.txt"
 VERL_TRAINER_MODULE: Final[str] = "verl.trainer.main_ppo"
 VERL_ROLLOUT_ENGINE: Final[str] = "vllm"
 # Required by verl's vLLM LoRA rollout when `lora.merge=False` (avoids dummy base-weight resync).
 VERL_LORA_LOAD_FORMAT: Final[str] = "safetensors"
+VERL_FULLFT_LOAD_FORMAT: Final[str] = "dummy"
 VERL_RESUME_MODE_AUTO: Final[str] = "auto"
 STALL_EXIT_CODE: Final[int] = 124
 
@@ -427,6 +429,8 @@ HF_SYNC_IGNORE_PATTERNS: Final[tuple[str, ...]] = (
     f"**/{VERL_GLOBAL_STEP_PREFIX}*/**",
     "**/rollouts_train/*.jsonl",
     "**/model_views/**",
+    "**/model-*.safetensors",
+    "**/model.safetensors",
     "**/optim*",
     "**/fsdp*",
     "*.tmp",

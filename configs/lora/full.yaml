@@ -1,0 +1,11 @@
+rank: 0
+alpha: 32
+dropout: 0.0
+init_seed: 42
+init_mode: kaiming
+a0_scale: 1.0
+pg_rollouts_file: null
+merge: false
+target_modules: []
+init_adapter_dir: null
+default_lr: 1e-5

@@ -51,6 +51,7 @@ from rlvr_analysis.constants import (
     TRAINED_FILENAME,
     VERL_ADAPTER_SUBDIR,
     VERL_GLOBAL_STEP_PREFIX,
+    VERL_HF_MODEL_SUBDIR,
     WANDB_RESUME_ALLOW,
     EnvVar,
     SyncMode,
@@ -148,6 +149,11 @@ def list_verl_step_dirs(ckpt_dir: Path) -> list[tuple[int, Path]]:
 def verl_adapter_dir(verl_step_dir: Path) -> Path:
     """PEFT adapter directory inside one of `verl`'s `global_step_<k>/` checkpoints."""
     return verl_step_dir / VERL_ADAPTER_SUBDIR
+
+
+def verl_hf_model_dir(verl_step_dir: Path) -> Path:
+    """Full-FT HuggingFace checkpoint directory inside one of `verl`'s `global_step_<k>/` dirs."""
+    return verl_step_dir / VERL_HF_MODEL_SUBDIR
 
 
 class RunPaths(_PathLayout):

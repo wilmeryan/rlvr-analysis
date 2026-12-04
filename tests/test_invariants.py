@@ -37,20 +37,25 @@ SMOKE_EXP = "smoke_e2e"
 
 def test_exp_and_lora_presets_are_discovered() -> None:
     assert {"killswitch_kk", "post1_kk_r1", "post1_kk_r32", "post1_math_r32"} <= set(ALL_EXPS)
-    assert LORA_PRESETS == ["r1", "r32"]
+    assert LORA_PRESETS == ["full", "r1", "r32"]
 
 
 @pytest.mark.parametrize("exp", ALL_EXPS)
 def test_every_exp_preset_keeps_the_lora_diffing_contract(exp: str, compose_cfg) -> None:
     cfg = compose_cfg(f"+exp={exp}")
+    assert cfg.model.dtype == "bfloat16"
+    assert str(cfg.model.hf_path).endswith("-Base")
+    if int(cfg.lora.rank) == 0:
+        assert cfg.model.hf_path == "Qwen/Qwen3-8B-Base"
+        assert cfg.model.max_response_tokens == 2048
+        assert cfg.lora.init_adapter_dir is None
+        return
     assert list(cfg.lora.target_modules) == EXPECTED_TARGETS
     assert set(cfg.lora.target_modules) == ATTN_LORA_MODULES | MLP_LORA_MODULES
     assert FORBIDDEN_LORA_TARGETS.isdisjoint(cfg.lora.target_modules)
     assert cfg.lora.alpha == 32
     assert cfg.lora.merge is False
     assert cfg.lora.dropout == 0.0
-    assert cfg.model.dtype == "bfloat16"
-    assert str(cfg.model.hf_path).endswith("-Base")
     if exp != SMOKE_EXP:
         assert cfg.model.hf_path == "Qwen/Qwen3-8B-Base"
         assert cfg.lora.rank in (1, 32)
@@ -380,3 +385,46 @@ def test_post2_init_ablation_presets_and_sweep_manifest(compose_cfg) -> None:
         [{"exp": e, "seed": 1, "overrides": []} for e, _, _ in post2_exps]
     )
     assert [e.exp_name for e in entries] == [f"{e}_s1" for e, _, _ in post2_exps]
+
+
+def test_post2_fullft_preset_command_and_hf_checkpoint_archival(compose_cfg, tmp_path) -> None:
+    """Full-FT preset preserves all Dr. GRPO invariants, uses dummy load_format, and archives hf_model."""
+    import json
+
+    import numpy as np
+
+    from rlvr_analysis.train.telemetry import archive_and_prune_checkpoints, save_safetensors_numpy
+
+    cfg = compose_cfg("+exp=post2_kk_fullft")
+    assert int(cfg.lora.rank) == 0
+    assert float(cfg.algo.lr) == pytest.approx(1e-5)
+    assert int(cfg.task.total_steps) == 250
+    assert int(cfg.infra.n_gpus_per_node) == 4
+
+    cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
+    assert "actor_rollout_ref.model.lora_rank=0" in cmd
+    assert "actor_rollout_ref.rollout.load_format=dummy" in cmd
+    assert "actor_rollout_ref.rollout.layered_summon=False" in cmd
+    assert "actor_rollout_ref.actor.checkpoint.save_contents=[hf_model]" in cmd
+    assert "actor_rollout_ref.actor.optim.lr=1e-05" in cmd
+    assert not any(a.startswith("actor_rollout_ref.model.lora_adapter_path=") for a in cmd)
+    assert not any(a.startswith("actor_rollout_ref.model.target_modules=") for a in cmd)
+
+    # Full-FT hf_model milestone archival + pruning via hardlinks (zero disk doubling)
+    ckpt_dir = tmp_path / "fullft_run" / "checkpoints"
+    for step in (50, 150):
+        hf_dir = ckpt_dir / f"global_step_{step}" / "actor" / "huggingface"
+        hf_dir.mkdir(parents=True)
+        (hf_dir / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+        save_safetensors_numpy(
+            {"w": np.ones((2, 2), dtype=np.float32)}, hf_dir / "model.safetensors", dtype="BF16"
+        )
+    (ckpt_dir / "latest_checkpointed_iteration.txt").write_text("150\n")
+
+    archive_and_prune_checkpoints(
+        ckpt_dir, milestone_steps={0, 150, 200, 250}, is_final=False, require_verl_marker=True
+    )
+    assert not (ckpt_dir / "global_step_50").exists()
+    assert not (ckpt_dir / "step_50").exists()
+    assert (ckpt_dir / "step_150" / "model.safetensors").exists()
+    assert (ckpt_dir / "global_step_150").exists()

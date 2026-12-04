@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - override /task: kk
+  - override /lora: full
+  - override /algo: dr_grpo
+  - override /infra: h100_4gpu_fullft
+
+post: post2
+exp_group: ${post}_${task.name}_fullft
+exp_name: ${exp_group}_s${seed}
+
+task:
+  total_steps: 250
+  eval_freq: 25
+  save_freq: 50
+  milestone_steps: [0, 150, 200, 250]

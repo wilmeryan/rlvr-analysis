@@ -18,11 +18,18 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
-from rlvr_analysis.config import AdapterPaths, RunPaths, list_verl_step_dirs, verl_adapter_dir
+from rlvr_analysis.config import (
+    AdapterPaths,
+    RunPaths,
+    list_verl_step_dirs,
+    verl_adapter_dir,
+    verl_hf_model_dir,
+)
 from rlvr_analysis.constants import (
     ATTN_LORA_MODULES,
     LOG_STEP_PATTERN,
     MLP_LORA_MODULES,
+    MODEL_CONFIG_FILENAME,
     TEXT_ENCODING,
     UNKNOWN_LABEL,
     UNTAGGED_WRONG_LABEL,
@@ -371,13 +378,54 @@ def _is_complete_adapter_dir(adapter_dir: Path) -> bool:
     return _is_valid_safetensors_file(adapter.weights_file)
 
 
-def _atomic_copy_dir(src: Path, dst: Path) -> None:
-    """Copy `src` into `dst` via a sibling temp directory so `dst` never appears half-copied."""
+_HF_INDEX_FILENAME = "model.safetensors.index.json"
+
+
+def _is_complete_hf_model_dir(hf_dir: Path) -> bool:
+    """True when `config.json` and all expected `.safetensors` shards are byte-complete."""
+    cfg_file = hf_dir / MODEL_CONFIG_FILENAME
+    if not cfg_file.exists():
+        return False
+    try:
+        cfg_obj = read_json(cfg_file)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg_obj, dict):
+        return False
+
+    index_file = hf_dir / _HF_INDEX_FILENAME
+    if index_file.exists():
+        try:
+            index_obj = read_json(index_file)
+        except (OSError, ValueError):
+            return False
+        weight_map = index_obj.get("weight_map") if isinstance(index_obj, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        shard_paths = [hf_dir / name for name in sorted({str(v) for v in weight_map.values()})]
+    else:
+        shard_paths = sorted(hf_dir.glob("*.safetensors"))
+
+    return bool(shard_paths) and all(
+        p.exists() and _is_valid_safetensors_file(p) for p in shard_paths
+    )
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _atomic_copy_dir(src: Path, dst: Path, *, hardlink: bool = False) -> None:
+    """Copy (or hardlink) `src` into `dst` via a sibling temp directory."""
     tmp_dst = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
     if tmp_dst.exists():
         shutil.rmtree(tmp_dst, ignore_errors=True)
     try:
-        shutil.copytree(src, tmp_dst)
+        copy_fn = _link_or_copy if hardlink else shutil.copy2
+        shutil.copytree(src, tmp_dst, copy_function=copy_fn)
         os.replace(tmp_dst, dst)
     except Exception:
         shutil.rmtree(tmp_dst, ignore_errors=True)
@@ -429,6 +477,7 @@ def archive_and_prune_checkpoints(
             step
             for step, step_dir in step_pairs
             if _is_complete_adapter_dir(verl_adapter_dir(step_dir))
+            or _is_complete_hf_model_dir(verl_hf_model_dir(step_dir))
         ]
         safe_step = complete_steps[-1] if complete_steps else None
 
@@ -446,6 +495,7 @@ def archive_and_prune_checkpoints(
             safe_dir = step_dir
 
         adapter_src = verl_adapter_dir(step_dir)
+        hf_src = verl_hf_model_dir(step_dir)
         if _is_complete_adapter_dir(adapter_src):
             if lora_stats_path is not None:
                 append_lora_stats_if_missing(lora_stats_path, step0_dir, adapter_src, step)
@@ -453,6 +503,10 @@ def archive_and_prune_checkpoints(
                 dst = run_paths.step_ckpt_dir(step)
                 if not dst.exists():
                     _atomic_copy_dir(adapter_src, dst)
+        elif _is_complete_hf_model_dir(hf_src) and step in milestone_steps:
+            dst = run_paths.step_ckpt_dir(step)
+            if not dst.exists():
+                _atomic_copy_dir(hf_src, dst, hardlink=True)
 
         if step < safe_step:
             processed.append(step)
