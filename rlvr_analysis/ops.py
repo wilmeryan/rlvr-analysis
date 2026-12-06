@@ -77,6 +77,7 @@ class VastInstanceInfo(_OpsModel):
 
     instance_id: int
     status: str
+    intended_status: NonEmptyStr = None
     gpu_name: NonEmptyStr = None
     num_gpus: LenientInt = None
     label: NonEmptyStr = None
@@ -90,11 +91,13 @@ class VastInstanceInfo(_OpsModel):
     @classmethod
     def from_api(cls, instance_id: int, payload: dict[str, Any]) -> VastInstanceInfo:
         status = payload.get("actual_status") or payload.get("cur_state")
+        intended = payload.get("intended_status")
         return cls.model_validate(
             {
                 **payload,
                 "instance_id": int(instance_id),
                 "status": str(status or VastInstanceStatus.UNKNOWN).lower(),
+                "intended_status": str(intended).lower() if intended else None,
             }
         )
 

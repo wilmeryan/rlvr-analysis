@@ -645,3 +645,58 @@ def test_svd_tracks_torch_readout_and_peft_reload(
         out = peft_model(**enc)
     assert out.logits.shape[:2] == enc["input_ids"].shape
     assert torch.isfinite(out.logits).all()
+
+
+def test_adamw_path_decay_lora_a_invariants() -> None:
+    """Verify zero-grad invariance, A_0 dissolution, bounded equilibrium norm, and untouched B."""
+    from rlvr_analysis.train.optimizers import AdamWPathDecayLoraA
+
+    torch.manual_seed(0)
+    lora_a = torch.nn.Parameter(torch.randn(4, 512) * 0.02)
+    lora_b = torch.nn.Parameter(torch.zeros(512, 4))
+    a0 = lora_a.detach().clone()
+    a0_norms = a0.norm(dim=1)
+
+    opt = AdamWPathDecayLoraA([lora_a, lora_b], lr=1e-2, lora_a_target_rel_norm=1.0)
+    assert opt.num_lora_a_params == 1
+
+    b_ref = torch.nn.Parameter(torch.zeros(512, 4))
+    opt_b_ref = torch.optim.AdamW([b_ref], lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0)
+
+    # 1. Zero-grad / quiet steps cause ZERO decay on lora_A
+    lora_a.grad = torch.zeros_like(lora_a)
+    lora_b.grad = torch.zeros_like(lora_b)
+    b_ref.grad = torch.zeros_like(b_ref)
+    for _ in range(10):
+        opt.step()
+        opt_b_ref.step()
+    torch.testing.assert_close(lora_a.detach(), a0)
+
+    # 2. Orthogonal constant-direction updates dissolve A_0 and saturate row norm at c_target = ||a0||
+    # Construct unit direction strictly orthogonal to all rows of a0
+    q_a0, _ = torch.linalg.qr(a0.T, mode="reduced")
+    raw_dir = torch.randn(512)
+    raw_dir = raw_dir - q_a0 @ (q_a0.T @ raw_dir)
+    unit_dir = raw_dir / raw_dir.norm()
+
+    for _ in range(60):
+        lora_a.grad = -unit_dir.unsqueeze(0).expand_as(lora_a).clone()
+        b_grad = torch.ones_like(lora_b) * 0.1
+        lora_b.grad = b_grad.clone()
+        b_ref.grad = b_grad.clone()
+        opt.step()
+        opt_b_ref.step()
+
+    # lora_B must be bitwise identical to plain AdamW (zero decay on B)
+    torch.testing.assert_close(lora_b.detach(), b_ref.detach())
+
+    # Projection onto A_0 must have dissolved dramatically while row norms stay bounded by ||a0||
+    a_final = lora_a.detach()
+    proj_a0 = (a_final * a0).sum(dim=1) / (a0_norms**2)
+    assert float(proj_a0.abs().max()) < 0.05
+    assert float((a_final.norm(dim=1) / a0_norms).max()) <= 1.05
+
+    # 3. Flattened 1D params (e.g. misconfigured FSDP1) must fail loudly instead of silent no-op
+    flat = torch.nn.Parameter(torch.randn(4 * 512))
+    with pytest.raises(RuntimeError, match="matched 0 2D lora_A"):
+        AdamWPathDecayLoraA([flat], lr=1e-4)

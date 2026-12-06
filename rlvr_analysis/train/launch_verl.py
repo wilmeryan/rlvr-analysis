@@ -280,7 +280,7 @@ def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
     """Map `cfg.algo` fields to exact `verl` CLI overrides (checked for completeness in CI)."""
     prompts_per_step = int(algo_cfg.prompts_per_step)
     betas_str = f"[{float(algo_cfg.adam_beta1)},{float(algo_cfg.adam_beta2)}]"
-    return {
+    overrides: dict[str, Any] = {
         "data.train_batch_size": prompts_per_step,
         # Unbiased Dr. GRPO objective (beta = 0.0 in both loss and reward)
         "algorithm.adv_estimator": algo_cfg.adv_estimator,
@@ -305,6 +305,19 @@ def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
         "actor_rollout_ref.rollout.top_p": algo_cfg.top_p,
         "actor_rollout_ref.rollout.calculate_log_probs": algo_cfg.calculate_log_probs,
     }
+    path_decay_rel_norm = algo_cfg.lora_a_path_decay_rel_norm
+    if path_decay_rel_norm is not None:
+        rel_norm = float(path_decay_rel_norm)
+        if rel_norm <= 0.0:
+            raise ValueError(f"algo.lora_a_path_decay_rel_norm must be > 0, got {rel_norm}")
+        overrides["actor_rollout_ref.actor.optim.optimizer_impl"] = "rlvr_analysis.train.optimizers"
+        overrides["actor_rollout_ref.actor.optim.optimizer"] = "AdamWPathDecayLoraA"
+        overrides[
+            "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_target_rel_norm"
+        ] = rel_norm
+        # Keep LoRA weights as unflattened 2D tensors so AdamWPathDecayLoraA sees exact (r, d_in) rows.
+        overrides["actor_rollout_ref.actor.fsdp_config.use_orig_params"] = True
+    return overrides
 
 
 def build_verl_command(

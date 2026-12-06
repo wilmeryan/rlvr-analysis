@@ -428,3 +428,18 @@ def test_post2_fullft_preset_command_and_hf_checkpoint_archival(compose_cfg, tmp
     assert not (ckpt_dir / "step_50").exists()
     assert (ckpt_dir / "step_150" / "model.safetensors").exists()
     assert (ckpt_dir / "global_step_150").exists()
+
+
+def test_post2_pathdecay_preset_forwards_custom_optimizer(compose_cfg, tmp_path) -> None:
+    """Path-decay preset keeps stock r=32 Kaiming A_0 and wires AdamWPathDecayLoraA cleanly."""
+    cfg = compose_cfg("+exp=post2_kk_r32_pathdecay")
+    assert cfg.lora.init_adapter_dir == "artifacts/init_adapters/r32_seed42"
+    assert float(cfg.algo.lora_a_path_decay_rel_norm) == pytest.approx(1.0)
+
+    cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
+    assert "actor_rollout_ref.actor.optim.optimizer_impl=rlvr_analysis.train.optimizers" in cmd
+    assert "actor_rollout_ref.actor.optim.optimizer=AdamWPathDecayLoraA" in cmd
+    assert (
+        "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_target_rel_norm=1.0" in cmd
+    )
+    assert "actor_rollout_ref.actor.fsdp_config.use_orig_params=True" in cmd

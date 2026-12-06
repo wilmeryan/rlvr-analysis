@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import shlex
 import shutil
@@ -1035,19 +1036,20 @@ def vast_ls() -> None:
     if not instances:
         typer.echo("No Vast.ai instances found.")
         return
-    header = f"{'ID':>10}  {'STATUS':<10}  {'GPU':<18}  {'N':>2}  {'$/HR':>6}  {'DISK':>6}  SSH"
+    header = f"{'ID':>10}  {'STATUS':<10}  {'INTENDED':<10}  {'GPU':<18}  {'N':>2}  {'$/HR':>6}  {'DISK':>6}  SSH"
     typer.echo(header)
     typer.echo("-" * len(header))
     for inst in instances:
         dph = f"${inst.dph_total:.2f}" if inst.dph_total is not None else "?"
         disk = f"{inst.disk_space_gb:.0f}GB" if inst.disk_space_gb is not None else "?"
+        intended = inst.intended_status or "-"
         ssh_cmd = (
             f"ssh -p {inst.ssh_port} {inst.ssh_target}"
             if (inst.ssh_target and inst.ssh_port is not None)
             else "-"
         )
         typer.echo(
-            f"{inst.instance_id:>10}  {inst.status:<10}  {(inst.gpu_name or '?'):<18}  "
+            f"{inst.instance_id:>10}  {inst.status:<10}  {intended:<10}  {(inst.gpu_name or '?'):<18}  "
             f"{(inst.num_gpus or 0):>2}  {dph:>6}  {disk:>6}  {ssh_cmd}"
         )
 
@@ -1370,13 +1372,25 @@ def vast_start(
     ] = 300,
 ) -> None:
     """Resume a stopped Vast.ai instance."""
-    from rlvr_analysis.ops import fix_remote_cuda_compat, start_vast_instance, wait_for_vast_ssh
+    from rlvr_analysis.ops import (
+        fix_remote_cuda_compat,
+        start_vast_instance,
+        stop_vast_instance,
+        wait_for_vast_ssh,
+    )
 
     settings, api_key = _require_vast_api_key()
     eff_id = _resolve_vast_instance_id(instance_id, settings)
     start_vast_instance(eff_id, api_key)
     if wait:
-        info = wait_for_vast_ssh(eff_id, api_key, timeout_sec=float(wait_timeout_sec))
+        try:
+            info = wait_for_vast_ssh(eff_id, api_key, timeout_sec=float(wait_timeout_sec))
+        except BaseException:
+            # Always roll back intended_status -> stopped if start times out or is cancelled,
+            # so Vast.ai never silently boots an abandoned instance hours later when GPUs free up.
+            with contextlib.suppress(Exception):
+                stop_vast_instance(eff_id, api_key)
+            raise
         fix_remote_cuda_compat(info)
         typer.echo(f"Instance {eff_id} ready: ssh -p {info.ssh_port} {info.ssh_target}")
     else:
