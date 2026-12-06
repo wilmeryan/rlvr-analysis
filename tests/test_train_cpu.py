@@ -700,3 +700,69 @@ def test_adamw_path_decay_lora_a_invariants() -> None:
     flat = torch.nn.Parameter(torch.randn(4 * 512))
     with pytest.raises(RuntimeError, match="matched 0 2D lora_A"):
         AdamWPathDecayLoraA([flat], lr=1e-4)
+
+
+def test_adamw_scaffold_decay_a0_only_invariants() -> None:
+    """Verify A_0-only scaffolding decay melts A_0 while leaving Delta_A and B 100% un-decayed."""
+    from rlvr_analysis.constants import LoraADecayMode
+    from rlvr_analysis.train.optimizers import AdamWPathDecayLoraA
+
+    torch.manual_seed(1)
+    lora_a = torch.nn.Parameter(torch.randn(4, 512) * 0.02)
+    lora_b = torch.nn.Parameter(torch.zeros(512, 4))
+    a0 = lora_a.detach().clone()
+    a0_norms = a0.norm(dim=1, keepdim=True)
+
+    # Twin plain AdamW reference receiving the exact same gradients on A and B
+    a_ref = torch.nn.Parameter(a0.clone())
+    b_ref = torch.nn.Parameter(torch.zeros(512, 4))
+
+    opt = AdamWPathDecayLoraA(
+        [lora_a, lora_b],
+        lr=1e-3,
+        lora_a_target_rel_norm=0.2,
+        lora_a_decay_mode=LoraADecayMode.A0_ONLY,
+    )
+    assert opt.decay_mode is LoraADecayMode.A0_ONLY
+    opt_ref = torch.optim.AdamW([a_ref, b_ref], lr=1e-3, betas=(0.9, 0.95), weight_decay=0.0)
+
+    # 1. Zero-grad steps cause ZERO decay on A_0
+    lora_a.grad = torch.zeros_like(lora_a)
+    lora_b.grad = torch.zeros_like(lora_b)
+    a_ref.grad = torch.zeros_like(a_ref)
+    b_ref.grad = torch.zeros_like(b_ref)
+    for _ in range(5):
+        opt.step()
+        opt_ref.step()
+    torch.testing.assert_close(lora_a.detach(), a0)
+    torch.testing.assert_close(opt.state[lora_a]["lora_a_alpha"], torch.ones_like(a0_norms))
+
+    # 2. Orthogonal gradients: A_0 melts away while Delta_A matches plain AdamW identically
+    q_a0, _ = torch.linalg.qr(a0.T, mode="reduced")
+    raw_dir = torch.randn(512)
+    raw_dir = raw_dir - q_a0 @ (q_a0.T @ raw_dir)
+    unit_dir = raw_dir / raw_dir.norm()
+
+    for step_idx in range(40):
+        g_a = -(1.0 + 0.05 * step_idx) * unit_dir.unsqueeze(0).expand_as(lora_a)
+        g_b = torch.ones_like(lora_b) * 0.1
+        lora_a.grad = g_a.clone()
+        a_ref.grad = g_a.clone()
+        lora_b.grad = g_b.clone()
+        b_ref.grad = g_b.clone()
+        opt.step()
+        opt_ref.step()
+
+    # Exact telescoping identity: a_T == alpha_T * a_0 + (a_ref_T - a_0) (zero forgetting of Delta_A!)
+    alpha_final = opt.state[lora_a]["lora_a_alpha"]
+    delta_a_plain = a_ref.detach() - a0
+    expected_a = alpha_final * a0 + delta_a_plain
+    torch.testing.assert_close(lora_a.detach(), expected_a, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(lora_b.detach(), b_ref.detach())
+
+    # Scaffolding alpha must have melted substantially (< 5% remaining) and match exact closed form
+    assert float(alpha_final.max()) < 0.05
+    scaffolding_proj = ((lora_a.detach() - delta_a_plain) * a0).sum(dim=1, keepdim=True) / (
+        a0_norms**2
+    )
+    torch.testing.assert_close(scaffolding_proj, alpha_final, atol=1e-5, rtol=1e-5)

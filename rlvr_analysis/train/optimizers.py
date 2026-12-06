@@ -1,16 +1,10 @@
-"""Parameter-free path-length-gated `lora_A` scaffolding decay optimizer for LoRA RLVR.
+"""Path-length-gated `lora_A` scaffolding decay optimizer for LoRA RLVR.
 
-For every row `a_i` of every `lora_A` matrix (leaving `lora_B` untouched):
-
-    a_{i, t+1} = exp(-||delta_{i,t}||_2 / (c_rel * ||a_{i,0}||_2)) * a_{i,t} + delta_{i,t}
-
-where `delta_{i,t}` is the AdamW parameter update on step `t` and `c_rel = 1.0` by default
-(zero extra hyperparameters):
-  - Zero decay on quiet / zero-advantage steps (`delta = 0 => exp(0) = 1`).
-  - Dissolves Step-0 random `A_0` scaffolding strictly as a function of cumulative learned path
-    length (invariant to LR and total step budget) while staying full-scale early (`st0-50`) to
-    prevent AdamW `r=32` channel pile-up.
-  - Strictly bounds `||a_i||_2 <= c_rel * ||a_{i,0}||_2`, preventing quadratic `B * dA` runaway.
+Supports two row-wise decay modes on every `lora_A` matrix (leaving `lora_B` untouched), driven
+strictly by cumulative AdamW step length `||delta_{i,t}||_2 / (c_rel * ||a_{i,0}||_2)`:
+  - `full`: exact zero-order-hold decay on the full row `a_i` (strictly bounds `||a_i|| <= c_rel ||a_{i,0}||`).
+  - `a0_only`: decays *only* the Step-0 random scaffolding `a_{i,0}` (`a_{i,t} = alpha_{i,t} a_{i,0} + Delta_a_{i,t}`),
+    leaving all learned `Delta_a` updates completely un-decayed and unbiased.
 """
 
 from __future__ import annotations
@@ -21,6 +15,7 @@ from typing import Any
 import torch
 
 from rlvr_analysis.config import get_logger
+from rlvr_analysis.constants import LoraADecayMode
 
 logger = get_logger(__name__)
 
@@ -58,6 +53,7 @@ class AdamWPathDecayLoraA(torch.optim.AdamW):
         amsgrad: bool = False,
         *,
         lora_a_target_rel_norm: float = 1.0,
+        lora_a_decay_mode: LoraADecayMode | str = LoraADecayMode.FULL,
         max_lora_rank: int = _DEFAULT_MAX_LORA_RANK,
         min_lora_in_dim: int = _DEFAULT_MIN_LORA_IN_DIM,
         require_lora_a: bool = True,
@@ -67,6 +63,7 @@ class AdamWPathDecayLoraA(torch.optim.AdamW):
             raise ValueError(
                 f"lora_a_target_rel_norm must be positive, got {lora_a_target_rel_norm}"
             )
+        self._decay_mode = LoraADecayMode(lora_a_decay_mode)
         super().__init__(
             params,
             lr=lr,
@@ -91,14 +88,20 @@ class AdamWPathDecayLoraA(torch.optim.AdamW):
                 "(e.g. `use_orig_params=True` or `strategy=fsdp2`)."
             )
         logger.info(
-            "AdamWPathDecayLoraA initialized: matched %d lora_A tensors (target_rel_norm=%.3f).",
+            "AdamWPathDecayLoraA initialized: matched %d lora_A tensors "
+            "(target_rel_norm=%.3f, decay_mode=%s).",
             len(self._lora_a_params),
             self._target_rel_norm,
+            self._decay_mode.value,
         )
 
     @property
     def num_lora_a_params(self) -> int:
         return len(self._lora_a_params)
+
+    @property
+    def decay_mode(self) -> LoraADecayMode:
+        return self._decay_mode
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
@@ -115,15 +118,32 @@ class AdamWPathDecayLoraA(torch.optim.AdamW):
             if "lora_a_kappa" not in st:
                 row_norm0 = a_prev.float().norm(dim=1, keepdim=True).clamp_min(_NORM_EPS)
                 st["lora_a_kappa"] = 1.0 / (self._target_rel_norm * row_norm0)
+                if self._decay_mode is LoraADecayMode.A0_ONLY:
+                    st["lora_a_init"] = a_prev.float().clone()
+                    st["lora_a_alpha"] = torch.ones_like(row_norm0)
+
             delta = (p.detach() - a_prev).float()
             delta_norm = delta.norm(dim=1, keepdim=True)
             kappa = st["lora_a_kappa"].to(device=delta.device, dtype=torch.float32)
             x = kappa * delta_norm
             decay = torch.exp(-x)
-            # Exact zero-order-hold integral of da/ds = -kappa * a + u: strictly bounds ||a|| <= 1/kappa
-            # for any step size (eliminates discrete-time overshoot when x is large).
-            step_scale = torch.where(x > 1e-6, -torch.expm1(-x) / x.clamp_min(1e-6), 1.0 - 0.5 * x)
-            a_new = decay * a_prev.float() + step_scale * delta
+
+            if self._decay_mode is LoraADecayMode.A0_ONLY:
+                # Exact telescoping identity: a_t = alpha_t * a_0 + sum_{k<=t} delta_k
+                # (zero decay on learned Delta_A; only Step-0 random scaffolding a_0 melts).
+                alpha_prev = st["lora_a_alpha"].to(device=delta.device, dtype=torch.float32)
+                delta_alpha = alpha_prev * (-torch.expm1(-x))
+                a_init = st["lora_a_init"].to(device=delta.device, dtype=torch.float32)
+                a_new = p.detach().float() - delta_alpha * a_init
+                st["lora_a_alpha"] = alpha_prev * decay
+            else:
+                # Exact zero-order-hold integral of da/ds = -kappa * a + u: strictly bounds ||a|| <= 1/kappa
+                # for any step size (eliminates discrete-time overshoot when x is large).
+                step_scale = torch.where(
+                    x > 1e-6, -torch.expm1(-x) / x.clamp_min(1e-6), 1.0 - 0.5 * x
+                )
+                a_new = decay * a_prev.float() + step_scale * delta
+
             p.copy_(a_new.to(dtype=p.dtype))
 
         return loss

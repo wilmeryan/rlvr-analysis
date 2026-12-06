@@ -79,6 +79,11 @@ class LoraInitMode(StrEnumBase):
     PGLORA = "pglora"
 
 
+class LoraADecayMode(StrEnumBase):
+    FULL = "full"
+    A0_ONLY = "a0_only"
+
+
 class LayerBand(StrEnumBase):
     """Depth bands for layerwise SVD analysis (`early: L0–9`, `mid: L10–26`, `late: L27–35`)."""
 

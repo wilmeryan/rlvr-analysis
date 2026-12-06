@@ -431,10 +431,11 @@ def test_post2_fullft_preset_command_and_hf_checkpoint_archival(compose_cfg, tmp
 
 
 def test_post2_pathdecay_preset_forwards_custom_optimizer(compose_cfg, tmp_path) -> None:
-    """Path-decay preset keeps stock r=32 Kaiming A_0 and wires AdamWPathDecayLoraA cleanly."""
+    """Path-decay and A_0-only scaffold-decay presets keep stock r=32 Kaiming A_0 and wire optimizer."""
     cfg = compose_cfg("+exp=post2_kk_r32_pathdecay")
     assert cfg.lora.init_adapter_dir == "artifacts/init_adapters/r32_seed42"
     assert float(cfg.algo.lora_a_path_decay_rel_norm) == pytest.approx(1.0)
+    assert str(cfg.algo.lora_a_path_decay_mode) == "full"
 
     cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
     assert "actor_rollout_ref.actor.optim.optimizer_impl=rlvr_analysis.train.optimizers" in cmd
@@ -442,4 +443,21 @@ def test_post2_pathdecay_preset_forwards_custom_optimizer(compose_cfg, tmp_path)
     assert (
         "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_target_rel_norm=1.0" in cmd
     )
+    assert "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_decay_mode=full" in cmd
     assert "actor_rollout_ref.actor.fsdp_config.use_orig_params=True" in cmd
+
+    cfg_scaf = compose_cfg("+exp=post2_kk_r32_scaffolddecay")
+    assert cfg_scaf.lora.init_adapter_dir == "artifacts/init_adapters/r32_seed42"
+    assert float(cfg_scaf.algo.lora_a_path_decay_rel_norm) == pytest.approx(0.2)
+    assert str(cfg_scaf.algo.lora_a_path_decay_mode) == "a0_only"
+
+    cmd_scaf, _ = build_verl_command(cfg_scaf, tmp_path / cfg_scaf.exp_name)
+    assert (
+        "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_target_rel_norm=0.2"
+        in cmd_scaf
+    )
+    assert (
+        "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_decay_mode=a0_only"
+        in cmd_scaf
+    )
+    assert "actor_rollout_ref.actor.fsdp_config.use_orig_params=True" in cmd_scaf

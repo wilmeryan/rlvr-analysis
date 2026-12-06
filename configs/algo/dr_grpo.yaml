@@ -25,3 +25,5 @@ warmup_steps: 10
 lr_scheduler: constant_with_warmup
 # Optional path-length-gated lora_A decay (`c_rel` in exp(-||delta|| / (c_rel * ||a_0||))); null = standard AdamW.
 lora_a_path_decay_rel_norm: null
+# Decay target mode when lora_a_path_decay_rel_norm is set: `full` (whole row) or `a0_only` (only Step-0 A_0 scaffolding).
+lora_a_path_decay_mode: full

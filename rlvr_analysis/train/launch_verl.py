@@ -54,6 +54,7 @@ from rlvr_analysis.constants import (
     WANDB_MILESTONE_TABLE_KEY,
     AlgoName,
     EnvVar,
+    LoraADecayMode,
     PromptTemplate,
     SyncMode,
 )
@@ -306,6 +307,7 @@ def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
         "actor_rollout_ref.rollout.calculate_log_probs": algo_cfg.calculate_log_probs,
     }
     path_decay_rel_norm = algo_cfg.lora_a_path_decay_rel_norm
+    decay_mode = LoraADecayMode(algo_cfg.lora_a_path_decay_mode)
     if path_decay_rel_norm is not None:
         rel_norm = float(path_decay_rel_norm)
         if rel_norm <= 0.0:
@@ -315,6 +317,9 @@ def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
         overrides[
             "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_target_rel_norm"
         ] = rel_norm
+        overrides["+actor_rollout_ref.actor.optim.override_optimizer_config.lora_a_decay_mode"] = (
+            decay_mode.value
+        )
         # Keep LoRA weights as unflattened 2D tensors so AdamWPathDecayLoraA sees exact (r, d_in) rows.
         overrides["actor_rollout_ref.actor.fsdp_config.use_orig_params"] = True
     return overrides
