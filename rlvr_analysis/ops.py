@@ -20,6 +20,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from rlvr_analysis.config import EnvSettings, get_logger
 from rlvr_analysis.constants import (
+    AUTO_STOP_HOLD_RELPATH,
     DEFAULT_REMOTE_DIR,
     DEFAULT_SSH_PORT,
     DONE_FILENAME,
@@ -269,14 +270,43 @@ def stop_vast_instance(instance_id: int, api_key: str) -> bool:
     return True
 
 
+def active_auto_stop_hold_pid(hold_path: Path | None = None) -> int | None:
+    """Return an active queued-job PID holding Vast.ai auto-stop, or `None` if absent/stale."""
+    path = hold_path or AUTO_STOP_HOLD_RELPATH
+    if not path.is_file():
+        return None
+    try:
+        pid = int(path.read_text(encoding=TEXT_ENCODING).strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        return pid
+    return pid
+
+
 def maybe_auto_stop_vast_instance(
     settings: EnvSettings | None = None,
     enabled_override: bool | None = None,
+    hold_path: Path | None = None,
 ) -> bool:
     """Stop the active Vast.ai instance if `VAST_AUTO_STOP` (or override) + credentials are set."""
     cfg = settings or EnvSettings()
     should_stop = cfg.vast_auto_stop if enabled_override is None else bool(enabled_override)
     if not should_stop:
+        return False
+    holder_pid = active_auto_stop_hold_pid(hold_path=hold_path)
+    if holder_pid is not None:
+        logger.info(
+            "Deferring Vast.ai auto-stop: queued pipeline PID %d is still active (%s).",
+            holder_pid,
+            hold_path or AUTO_STOP_HOLD_RELPATH,
+        )
         return False
     api_key = cfg.vast_api_key_value
     if not api_key or cfg.vast_instance_id is None:

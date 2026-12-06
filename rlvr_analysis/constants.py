@@ -285,6 +285,7 @@ TEXT_ENCODING: Final[str] = "utf-8"
 # Artifact File & Directory Names (`runs/<exp_name>/`, PEFT adapters, eval dumps)
 # ---------------------------------------------------------------------------
 RUNS_DIRNAME: Final[str] = "runs"
+AUTO_STOP_HOLD_RELPATH: Final[Path] = Path(RUNS_DIRNAME) / "_logs" / "auto_stop_hold.pid"
 ARTIFACTS_DIRNAME: Final[str] = "artifacts"
 PROCESSED_DATA_DIR: Final[Path] = Path("data") / "processed"
 TRAIN_LOG_FILENAME: Final[str] = "train.log"

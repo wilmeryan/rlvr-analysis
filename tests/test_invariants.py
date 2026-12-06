@@ -461,3 +461,36 @@ def test_post2_pathdecay_preset_forwards_custom_optimizer(compose_cfg, tmp_path)
         in cmd_scaf
     )
     assert "actor_rollout_ref.actor.fsdp_config.use_orig_params=True" in cmd_scaf
+
+
+def test_post2_atten0p3_preset_and_auto_stop_hold_lock(compose_cfg, tmp_path) -> None:
+    """`post2_kk_r32_atten0p3` isolates 0.3x Kaiming on plain AdamW; hold lock defers only live PIDs."""
+    import os
+
+    from rlvr_analysis.ops import active_auto_stop_hold_pid
+
+    cfg = compose_cfg("+exp=post2_kk_r32_atten0p3")
+    assert float(cfg.lora.a0_scale) == pytest.approx(0.3)
+    assert cfg.lora.init_adapter_dir == "artifacts/init_adapters/r32_atten0p3_seed42"
+    assert cfg.algo.lora_a_path_decay_rel_norm is None
+
+    cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
+    assert (
+        "actor_rollout_ref.model.lora_adapter_path=artifacts/init_adapters/r32_atten0p3_seed42"
+        in cmd
+    )
+    assert not any("AdamWPathDecayLoraA" in arg for arg in cmd)
+
+    hold = tmp_path / "auto_stop_hold.pid"
+    assert active_auto_stop_hold_pid(hold) is None
+    # Own PID is never treated as an external queued waiter
+    hold.write_text(f"{os.getpid()}\n")
+    assert active_auto_stop_hold_pid(hold) is None
+    # Stale dead PID is ignored (fail-safe: allows auto-stop)
+    hold.write_text("99999999\n")
+    assert active_auto_stop_hold_pid(hold) is None
+    # Live external PID (parent process) defers auto-stop cleanly
+    ppid = os.getppid()
+    if ppid > 0 and ppid != os.getpid():
+        hold.write_text(f"{ppid}\n")
+        assert active_auto_stop_hold_pid(hold) == ppid
