@@ -277,7 +277,7 @@ def get_or_create_wandb_id(run_dir: Path | RunPaths) -> str:
     return run_id
 
 
-def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
+def _build_algo_verl_overrides(algo_cfg: Any, *, lora_alpha: float = 32.0) -> dict[str, Any]:
     """Map `cfg.algo` fields to exact `verl` CLI overrides (checked for completeness in CI)."""
     prompts_per_step = int(algo_cfg.prompts_per_step)
     betas_str = f"[{float(algo_cfg.adam_beta1)},{float(algo_cfg.adam_beta2)}]"
@@ -308,6 +308,14 @@ def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
     }
     path_decay_rel_norm = algo_cfg.lora_a_path_decay_rel_norm
     decay_mode = LoraADecayMode(algo_cfg.lora_a_path_decay_mode)
+    spectral_cap_rel = algo_cfg.lora_b_spectral_cap_rel
+    spectral_cap_w0_path = algo_cfg.lora_b_spectral_cap_w0_path
+
+    if path_decay_rel_norm is not None and spectral_cap_rel is not None:
+        raise ValueError(
+            "algo.lora_a_path_decay_rel_norm and algo.lora_b_spectral_cap_rel are mutually exclusive."
+        )
+
     if path_decay_rel_norm is not None:
         rel_norm = float(path_decay_rel_norm)
         if rel_norm <= 0.0:
@@ -321,6 +329,28 @@ def _build_algo_verl_overrides(algo_cfg: Any) -> dict[str, Any]:
             decay_mode.value
         )
         # Keep LoRA weights as unflattened 2D tensors so AdamWPathDecayLoraA sees exact (r, d_in) rows.
+        overrides["actor_rollout_ref.actor.fsdp_config.use_orig_params"] = True
+
+    if spectral_cap_rel is not None:
+        cap_rel = float(spectral_cap_rel)
+        if cap_rel <= 0.0:
+            raise ValueError(f"algo.lora_b_spectral_cap_rel must be > 0, got {cap_rel}")
+        if not spectral_cap_w0_path:
+            raise ValueError(
+                "algo.lora_b_spectral_cap_rel requires algo.lora_b_spectral_cap_w0_path."
+            )
+        overrides["actor_rollout_ref.actor.optim.optimizer_impl"] = "rlvr_analysis.train.optimizers"
+        overrides["actor_rollout_ref.actor.optim.optimizer"] = "AdamWSpectralCapLoraB"
+        overrides["+actor_rollout_ref.actor.optim.override_optimizer_config.lora_alpha"] = float(
+            lora_alpha
+        )
+        overrides["+actor_rollout_ref.actor.optim.override_optimizer_config.rel_sigma1_cap"] = (
+            cap_rel
+        )
+        overrides["+actor_rollout_ref.actor.optim.override_optimizer_config.w0_sigma1_path"] = str(
+            spectral_cap_w0_path
+        )
+        # Keep LoRA weights as unflattened 2D tensors so AdamWSpectralCapLoraB sees exact (A, B) pairs.
         overrides["actor_rollout_ref.actor.fsdp_config.use_orig_params"] = True
     return overrides
 
@@ -373,7 +403,10 @@ def build_verl_command(
         # Model & LoRA / Full-FT
         **model_overrides,
         # Algorithm, optimizer & rollout sampling (`cfg.algo`)
-        **_build_algo_verl_overrides(cfg.algo),
+        **_build_algo_verl_overrides(
+            cfg.algo,
+            lora_alpha=float(cfg.lora.get("alpha", 32.0)),
+        ),
         # Infra micro-batching, offloading & vLLM engine
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": cfg.infra.ppo_micro_batch_size_per_gpu,
         "actor_rollout_ref.actor.fsdp_config.param_offload": cfg.infra.param_offload,

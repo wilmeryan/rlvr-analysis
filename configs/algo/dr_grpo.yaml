@@ -27,3 +27,7 @@ lr_scheduler: constant_with_warmup
 lora_a_path_decay_rel_norm: null
 # Decay target mode when lora_a_path_decay_rel_norm is set: `full` (whole row) or `a0_only` (only Step-0 A_0 scaffolding).
 lora_a_path_decay_mode: full
+# Optional B-only spectral trust region enforcing sigma_1((alpha/r) B A) <= tau * sigma_1(W_0); null = standard AdamW.
+lora_b_spectral_cap_rel: null
+# Path to per-layer base-model sigma_1(W_0) JSON (required when lora_b_spectral_cap_rel is set).
+lora_b_spectral_cap_w0_path: null

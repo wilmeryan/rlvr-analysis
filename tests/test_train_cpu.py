@@ -766,3 +766,152 @@ def test_adamw_scaffold_decay_a0_only_invariants() -> None:
         a0_norms**2
     )
     torch.testing.assert_close(scaffolding_proj, alpha_final, atol=1e-5, rtol=1e-5)
+
+
+def test_adamw_spectral_cap_lora_b_invariants(tmp_path: Path) -> None:
+    """Verify exact QR-SVD norm, below-cap no-op, B-only direction-preserving cap, and W_0 JSON checks."""
+    from rlvr_analysis.train.optimizers import (
+        AdamWSpectralCapLoraB,
+        compute_lora_spectral_norm,
+    )
+
+    torch.manual_seed(7)
+    # 1. Exact QR-SVD matches dense matrix_norm(scale * B @ A, ord=2) for both r=1 and r=8
+    for rank in (1, 8):
+        a = torch.randn(rank, 512)
+        b = torch.randn(384, rank)
+        scale = 32.0 / rank
+        dense_s1 = float(torch.linalg.matrix_norm(scale * (b @ a), ord=2).item())
+        fast_s1 = compute_lora_spectral_norm(a, b, scale)
+        assert fast_s1 == pytest.approx(dense_s1, rel=1e-5, abs=1e-5)
+
+    # 2. Below-cap no-op + above-cap B-only scaling preserving exact Delta_W direction & untouched A
+    a_init = torch.randn(8, 512) * 0.02
+    a_cap = torch.nn.Parameter(a_init.clone())
+    b_cap = torch.nn.Parameter(torch.zeros(384, 8))
+    a_ref = torch.nn.Parameter(a_init.clone())
+    b_ref = torch.nn.Parameter(torch.zeros(384, 8))
+
+    w0_json = tmp_path / "w0_sigma1.json"
+    w0_json.write_text(
+        json.dumps(
+            {
+                "model": "tiny",
+                "per_layer": {
+                    "down_proj": {
+                        "0": {"sigma1": 10.0, "fro": 50.0, "shape": [384, 512]},
+                    }
+                },
+            }
+        )
+    )
+    # cap = 0.02 * 10.0 = 0.20, scale = 32 / 8 = 4.0
+    opt = AdamWSpectralCapLoraB(
+        [a_cap, b_cap],
+        lr=1e-3,
+        lora_alpha=32.0,
+        rel_sigma1_cap=0.02,
+        w0_sigma1_path=str(w0_json),
+        damp_exp_avg=True,
+    )
+    opt_ref = torch.optim.AdamW([a_ref, b_ref], lr=1e-3, betas=(0.9, 0.95), weight_decay=0.0)
+    assert opt.num_lora_pairs == 1
+    assert opt.spectral_caps == pytest.approx([0.20])
+
+    # Small first step stays strictly below cap -> bitwise identical to plain AdamW (pure no-op)
+    g_a = torch.randn_like(a_cap) * 0.1
+    g_b = torch.randn_like(b_cap) * 0.1
+    a_cap.grad, b_cap.grad = g_a.clone(), g_b.clone()
+    a_ref.grad, b_ref.grad = g_a.clone(), g_b.clone()
+    opt.step()
+    opt_ref.step()
+    assert opt.last_cap_stats["capped_count"] == 0
+    torch.testing.assert_close(a_cap.detach(), a_ref.detach())
+    torch.testing.assert_close(b_cap.detach(), b_ref.detach())
+
+    # Push strongly with coherent gradients so unconstrained sigma_1 far exceeds 0.20
+    u_dir = torch.randn(384, 1)
+    v_dir = torch.randn(1, 512)
+    for _ in range(40):
+        g_a_big = -torch.ones(8, 1) @ v_dir
+        g_b_big = -u_dir @ torch.ones(1, 8)
+        a_cap.grad, b_cap.grad = g_a_big.clone(), g_b_big.clone()
+        a_ref.grad, b_ref.grad = g_a_big.clone(), g_b_big.clone()
+        opt.step()
+        opt_ref.step()
+
+    # Unconstrained reference blew way past 0.20; capped run stayed strictly <= 0.20
+    s1_ref = compute_lora_spectral_norm(a_ref, b_ref, scale=4.0)
+    s1_cap = compute_lora_spectral_norm(a_cap, b_cap, scale=4.0)
+    assert s1_ref > 1.0
+    assert s1_cap == pytest.approx(0.20, rel=1e-5, abs=1e-5)
+    assert opt.last_cap_stats["capped_count"] == 1
+    assert float(opt.last_cap_stats["min_gamma"]) < 1.0
+
+    # A is completely untouched by the B-only cap (identical to plain AdamW!)
+    torch.testing.assert_close(a_cap.detach(), a_ref.detach())
+
+    # Direction of B @ A is preserved (scalar B scaling keeps >0.999 alignment over 40 steps,
+    # even with Step-1 random noise damped relative to the coherent Steps 2..41 signal)
+    dw_cap = (4.0 * (b_cap.detach() @ a_cap.detach())).reshape(-1)
+    dw_ref = (4.0 * (b_ref.detach() @ a_ref.detach())).reshape(-1)
+    cos_dir = float(torch.nn.functional.cosine_similarity(dw_cap, dw_ref, dim=0).item())
+    assert cos_dir > 0.999
+
+    # 3. Shape mismatch or flattened 1D FSDP tensors must fail loudly
+    bad_json = tmp_path / "bad_w0.json"
+    bad_json.write_text(
+        json.dumps({"per_layer": {"down_proj": {"0": {"sigma1": 10.0, "shape": [512, 384]}}}})
+    )
+    with pytest.raises(RuntimeError, match="shape mismatch"):
+        AdamWSpectralCapLoraB(
+            [torch.nn.Parameter(torch.randn(8, 512)), torch.nn.Parameter(torch.zeros(384, 8))],
+            rel_sigma1_cap=0.02,
+            w0_sigma1_path=str(bad_json),
+        )
+    with pytest.raises(RuntimeError, match="even nonzero list"):
+        AdamWSpectralCapLoraB([torch.nn.Parameter(torch.randn(8 * 512))], abs_sigma1_cap=0.2)
+
+
+def test_adamw_spectral_cap_matches_real_peft_qwen3_order(
+    tiny_model_dir: Path, tmp_path: Path
+) -> None:
+    """Verify PEFT Qwen3 parameter iteration order matches CANONICAL_LORA_MODULE_ORDER 1-to-1."""
+    from peft import LoraConfig, get_peft_model
+
+    from rlvr_analysis.train.optimizers import AdamWSpectralCapLoraB
+
+    base = transformers.AutoModelForCausalLM.from_pretrained(tiny_model_dir)
+    per_layer: dict[str, dict[str, dict[str, object]]] = {}
+    for layer_idx, layer in enumerate(base.model.layers):
+        for mod_name, linear in [
+            ("q_proj", layer.self_attn.q_proj),
+            ("k_proj", layer.self_attn.k_proj),
+            ("v_proj", layer.self_attn.v_proj),
+            ("o_proj", layer.self_attn.o_proj),
+            ("gate_proj", layer.mlp.gate_proj),
+            ("up_proj", layer.mlp.up_proj),
+            ("down_proj", layer.mlp.down_proj),
+        ]:
+            s1 = float(torch.linalg.matrix_norm(linear.weight.detach().float(), ord=2).item())
+            per_layer.setdefault(mod_name, {})[str(layer_idx)] = {
+                "sigma1": s1,
+                "shape": list(linear.weight.shape),
+            }
+
+    w0_json = tmp_path / "tiny_qwen3_sigma1.json"
+    w0_json.write_text(json.dumps({"model": "tiny_qwen3", "per_layer": per_layer}))
+
+    peft_model = get_peft_model(
+        base,
+        LoraConfig(r=RANK, lora_alpha=32, target_modules=EXPECTED_TARGETS, bias="none"),
+    )
+    opt = AdamWSpectralCapLoraB(
+        [p for p in peft_model.parameters() if p.requires_grad],
+        lr=1e-4,
+        lora_alpha=32.0,
+        rel_sigma1_cap=0.02,
+        w0_sigma1_path=str(w0_json),
+        min_lora_dim=16,
+    )
+    assert opt.num_lora_pairs == N_LAYERS * len(EXPECTED_TARGETS)

@@ -494,3 +494,31 @@ def test_post2_atten0p3_preset_and_auto_stop_hold_lock(compose_cfg, tmp_path) ->
     if ppid > 0 and ppid != os.getpid():
         hold.write_text(f"{ppid}\n")
         assert active_auto_stop_hold_pid(hold) == ppid
+
+
+def test_post2_speccap_preset_forwards_custom_optimizer(compose_cfg, tmp_path) -> None:
+    """`post2_kk_r32_speccap` keeps stock r=32 Kaiming A_0 and wires AdamWSpectralCapLoraB."""
+    cfg = compose_cfg("+exp=post2_kk_r32_speccap")
+    assert cfg.lora.init_adapter_dir == "artifacts/init_adapters/r32_seed42"
+    assert float(cfg.algo.lora_b_spectral_cap_rel) == pytest.approx(0.02)
+    assert str(cfg.algo.lora_b_spectral_cap_w0_path) == "artifacts/qwen3_8b_base_sigma1.json"
+    assert cfg.algo.lora_a_path_decay_rel_norm is None
+
+    cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
+    assert "actor_rollout_ref.actor.optim.optimizer_impl=rlvr_analysis.train.optimizers" in cmd
+    assert "actor_rollout_ref.actor.optim.optimizer=AdamWSpectralCapLoraB" in cmd
+    assert "+actor_rollout_ref.actor.optim.override_optimizer_config.lora_alpha=32.0" in cmd
+    assert "+actor_rollout_ref.actor.optim.override_optimizer_config.rel_sigma1_cap=0.02" in cmd
+    assert (
+        "+actor_rollout_ref.actor.optim.override_optimizer_config.w0_sigma1_path="
+        "artifacts/qwen3_8b_base_sigma1.json" in cmd
+    )
+    assert "actor_rollout_ref.actor.fsdp_config.use_orig_params=True" in cmd
+
+    # Mutual exclusivity between path-decay and spectral-cap optimizers
+    cfg_both = compose_cfg(
+        "+exp=post2_kk_r32_speccap",
+        "algo.lora_a_path_decay_rel_norm=1.0",
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        build_verl_command(cfg_both, tmp_path / "both")

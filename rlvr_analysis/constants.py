@@ -407,6 +407,15 @@ PASS_K_GRID: Final[tuple[int, ...]] = (1, 2, 4, 8, 16, 32, 64)
 FORBIDDEN_LORA_TARGETS: Final[frozenset[str]] = frozenset({"lm_head", "embed_tokens"})
 ATTN_LORA_MODULES: Final[frozenset[str]] = frozenset({"q_proj", "k_proj", "v_proj", "o_proj"})
 MLP_LORA_MODULES: Final[frozenset[str]] = frozenset({"gate_proj", "up_proj", "down_proj"})
+CANONICAL_LORA_MODULE_ORDER: Final[tuple[str, ...]] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
 RESIDUAL_WRITING_MODULES: Final[frozenset[str]] = frozenset({"o_proj", "down_proj"})
 PEFT_DEFAULT_ADAPTER: Final[str] = "default"
 EVAL_LORA_NAME: Final[str] = "eval_adapter"

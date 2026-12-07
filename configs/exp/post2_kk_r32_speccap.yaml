@@ -1,0 +1,21 @@
+# @package _global_
+defaults:
+  - override /task: kk
+  - override /lora: r32
+  - override /algo: dr_grpo
+
+post: post2
+exp_group: ${post}_${task.name}_r${lora.rank}_speccap
+exp_name: ${exp_group}_s${seed}
+
+# Stock 1.0x Kaiming r=32 at aggressive lr=1e-4 (reusing exact shared Step-0 r32_seed42 A_0)
+# with B-only spectral trust region: sigma_1((alpha/r) B A) <= 0.02 * sigma_1(W_0).
+algo:
+  lora_b_spectral_cap_rel: 0.02
+  lora_b_spectral_cap_w0_path: ${artifacts_root}/qwen3_8b_base_sigma1.json
+
+task:
+  total_steps: 250
+  eval_freq: 25
+  save_freq: 10
+  milestone_steps: [0, 10, 20, 50, 80, 100, 150, 170, 180, 200, 220, 250]

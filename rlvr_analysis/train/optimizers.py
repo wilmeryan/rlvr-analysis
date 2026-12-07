@@ -1,21 +1,22 @@
-"""Path-length-gated `lora_A` scaffolding decay optimizer for LoRA RLVR.
+"""Custom LoRA RLVR optimizers (`AdamWPathDecayLoraA` and `AdamWSpectralCapLoraB`).
 
-Supports two row-wise decay modes on every `lora_A` matrix (leaving `lora_B` untouched), driven
-strictly by cumulative AdamW step length `||delta_{i,t}||_2 / (c_rel * ||a_{i,0}||_2)`:
-  - `full`: exact zero-order-hold decay on the full row `a_i` (strictly bounds `||a_i|| <= c_rel ||a_{i,0}||`).
-  - `a0_only`: decays *only* the Step-0 random scaffolding `a_{i,0}` (`a_{i,t} = alpha_{i,t} a_{i,0} + Delta_a_{i,t}`),
-    leaving all learned `Delta_a` updates completely un-decayed and unbiased.
+1. `AdamWPathDecayLoraA`: progress-gated exponential decay on `lora_A` rows (`full` or `a0_only`).
+2. `AdamWSpectralCapLoraB`: exact `B`-only spectral trust region enforcing
+   `sigma_1((alpha / r) * B @ A) <= tau * sigma_1(W_0)` via fast O(r^2 (d_out + d_in)) QR-SVD
+   without touching `A` or warping the learned direction of `Delta_W`.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 import torch
 
 from rlvr_analysis.config import get_logger
-from rlvr_analysis.constants import LoraADecayMode
+from rlvr_analysis.constants import CANONICAL_LORA_MODULE_ORDER, TEXT_ENCODING, LoraADecayMode
 
 logger = get_logger(__name__)
 
@@ -38,6 +39,138 @@ def is_lora_a_param(
         and int(param.shape[1]) >= min_in_dim
         and int(param.shape[0]) < int(param.shape[1])
     )
+
+
+def is_lora_b_param(
+    param: torch.Tensor,
+    *,
+    max_rank: int = _DEFAULT_MAX_LORA_RANK,
+    min_out_dim: int = _DEFAULT_MIN_LORA_IN_DIM,
+) -> bool:
+    """Identify an unsharded 2D `lora_B` weight tensor `(d_out, r)` from unnamed parameters."""
+    return (
+        param.requires_grad
+        and param.ndim == 2
+        and 1 <= int(param.shape[1]) <= max_rank
+        and int(param.shape[0]) >= min_out_dim
+        and int(param.shape[1]) < int(param.shape[0])
+    )
+
+
+def compute_lora_spectral_norm(
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    scale: float,
+) -> float:
+    """Compute exact `sigma_1(scale * B @ A)` in O(r^2 (d_out + d_in)) via reduced QR + r x r SVD."""
+    if scale == 0.0:
+        return 0.0
+    a_f = lora_a.detach().float()
+    b_f = lora_b.detach().float()
+    rank = int(a_f.shape[0])
+    if rank == 1:
+        return abs(scale) * float(b_f.norm().item()) * float(a_f.norm().item())
+    _, r_b = torch.linalg.qr(b_f, mode="r")
+    _, r_a = torch.linalg.qr(a_f.T, mode="r")
+    core = r_b @ r_a.T
+    return abs(scale) * float(torch.linalg.matrix_norm(core, ord=2).item())
+
+
+def _pair_lora_ab_params(
+    param_groups: list[dict[str, Any]],
+    *,
+    max_rank: int = _DEFAULT_MAX_LORA_RANK,
+    min_dim: int = _DEFAULT_MIN_LORA_IN_DIM,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Pair consecutive `(lora_A, lora_B)` trainable 2D tensors in PEFT parameter registration order."""
+    candidates = [
+        p
+        for group in param_groups
+        for p in group["params"]
+        if is_lora_a_param(p, max_rank=max_rank, min_in_dim=min_dim)
+        or is_lora_b_param(p, max_rank=max_rank, min_out_dim=min_dim)
+    ]
+    if not candidates or len(candidates) % 2 != 0:
+        shapes = [tuple(p.shape) for g in param_groups for p in g["params"][:8]]
+        raise RuntimeError(
+            f"AdamWSpectralCapLoraB expected an even nonzero list of 2D (lora_A, lora_B) tensors, "
+            f"matched {len(candidates)} (first param shapes={shapes}). Ensure FSDP keeps unflattened "
+            "LoRA params (`use_orig_params=True`)."
+        )
+    pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for idx in range(0, len(candidates), 2):
+        p_a, p_b = candidates[idx], candidates[idx + 1]
+        if not (
+            is_lora_a_param(p_a, max_rank=max_rank, min_in_dim=min_dim)
+            and is_lora_b_param(p_b, max_rank=max_rank, min_out_dim=min_dim)
+            and int(p_a.shape[0]) == int(p_b.shape[1])
+        ):
+            raise RuntimeError(
+                f"AdamWSpectralCapLoraB expected consecutive (lora_A, lora_B) pair at index {idx // 2}, "
+                f"got shapes {tuple(p_a.shape)} and {tuple(p_b.shape)}."
+            )
+        pairs.append((p_a, p_b))
+    return pairs
+
+
+def _load_w0_sigma1_caps(
+    w0_sigma1_path: str | Path,
+    pairs: list[tuple[torch.Tensor, torch.Tensor]],
+    rel_sigma1_cap: float,
+) -> list[float]:
+    """Load per-layer `tau * sigma_1(W_0)` caps and strictly verify every `(d_out, d_in)` shape."""
+    path = Path(w0_sigma1_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"AdamWSpectralCapLoraB w0_sigma1_path not found: {path}. "
+            "Generate or pull `artifacts/qwen3_8b_base_sigma1.json` first."
+        )
+    payload = json.loads(path.read_text(encoding=TEXT_ENCODING))
+    per_layer = payload.get("per_layer")
+    if not isinstance(per_layer, dict) or not per_layer:
+        raise ValueError(f"Invalid w0_sigma1 JSON at {path}: missing non-empty 'per_layer' dict.")
+
+    ordered_modules = [m for m in CANONICAL_LORA_MODULE_ORDER if m in per_layer]
+    extra_modules = sorted(set(per_layer.keys()) - set(ordered_modules))
+    ordered_modules.extend(extra_modules)
+
+    layer_indices = sorted(
+        {int(layer_key) for mod_dict in per_layer.values() for layer_key in mod_dict}
+    )
+    expected_entries: list[tuple[str, float, tuple[int, int]]] = []
+    for layer_idx in layer_indices:
+        layer_key = str(layer_idx)
+        for mod in ordered_modules:
+            entry = per_layer[mod].get(layer_key)
+            if entry is None:
+                continue
+            shape = tuple(int(dim) for dim in entry["shape"])
+            if len(shape) != 2:
+                raise ValueError(f"Expected 2D shape for L{layer_idx}.{mod}, got {shape}")
+            expected_entries.append(
+                (f"L{layer_idx}.{mod}", float(entry["sigma1"]), (shape[0], shape[1]))
+            )
+
+    if len(expected_entries) != len(pairs):
+        raise RuntimeError(
+            f"AdamWSpectralCapLoraB pair count mismatch: optimizer found {len(pairs)} (A, B) pairs "
+            f"but {path} defines {len(expected_entries)} weight matrices."
+        )
+
+    caps: list[float] = []
+    for idx, ((p_a, p_b), (label, sigma1_w0, expected_shape)) in enumerate(
+        zip(pairs, expected_entries, strict=True)
+    ):
+        actual_shape = (int(p_b.shape[0]), int(p_a.shape[1]))
+        if actual_shape != expected_shape:
+            raise RuntimeError(
+                f"AdamWSpectralCapLoraB shape mismatch at pair {idx} ({label}): "
+                f"LoRA B@A has shape {actual_shape}, but {path} expects {expected_shape}."
+            )
+        if sigma1_w0 <= 0.0:
+            raise ValueError(f"Non-positive W_0 sigma_1 for {label}: {sigma1_w0}")
+        caps.append(rel_sigma1_cap * sigma1_w0)
+    return caps
 
 
 class AdamWPathDecayLoraA(torch.optim.AdamW):
@@ -145,5 +278,160 @@ class AdamWPathDecayLoraA(torch.optim.AdamW):
                 a_new = decay * a_prev.float() + step_scale * delta
 
             p.copy_(a_new.to(dtype=p.dtype))
+
+        return loss
+
+
+class AdamWSpectralCapLoraB(torch.optim.AdamW):
+    """`torch.optim.AdamW` with a `B`-only spectral trust region on `Delta_W = (alpha / r) B A`.
+
+    After each AdamW update, computes exact `sigma_1((alpha / r) B @ A)` via reduced QR + `r x r`
+    SVD. Whenever `sigma_1 > cap`, scales *only* `lora_B` (and optionally its first moment `exp_avg`)
+    by `gamma = cap / sigma_1`, preserving the exact learned direction of `Delta_W` and leaving `A`
+    completely untouched. Pure no-op whenever `sigma_1 <= cap`.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+        lr: float = 1e-4,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        amsgrad: bool = False,
+        *,
+        lora_alpha: float = 32.0,
+        rel_sigma1_cap: float | None = None,
+        w0_sigma1_path: str | None = None,
+        abs_sigma1_cap: float | None = None,
+        damp_exp_avg: bool = True,
+        max_lora_rank: int = _DEFAULT_MAX_LORA_RANK,
+        min_lora_dim: int = _DEFAULT_MIN_LORA_IN_DIM,
+        log_every: int = 10,
+        **kwargs: Any,
+    ) -> None:
+        if lora_alpha <= 0.0:
+            raise ValueError(f"lora_alpha must be positive, got {lora_alpha}")
+        if (rel_sigma1_cap is not None) == (abs_sigma1_cap is not None):
+            raise ValueError(
+                "AdamWSpectralCapLoraB requires setting exactly one of "
+                "`rel_sigma1_cap` (with `w0_sigma1_path`) or `abs_sigma1_cap`."
+            )
+        if rel_sigma1_cap is not None:
+            if float(rel_sigma1_cap) <= 0.0:
+                raise ValueError(f"rel_sigma1_cap must be positive, got {rel_sigma1_cap}")
+            if not w0_sigma1_path:
+                raise ValueError("rel_sigma1_cap requires a valid `w0_sigma1_path` JSON file.")
+        elif abs_sigma1_cap is not None and float(abs_sigma1_cap) <= 0.0:
+            raise ValueError(f"abs_sigma1_cap must be positive, got {abs_sigma1_cap}")
+
+        super().__init__(
+            params,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            amsgrad=amsgrad,
+            **kwargs,
+        )
+        self._lora_alpha = float(lora_alpha)
+        self._damp_exp_avg = bool(damp_exp_avg)
+        self._log_every = max(1, int(log_every))
+        self._step_count = 0
+        self._ever_capped = False
+
+        pairs = _pair_lora_ab_params(
+            self.param_groups,
+            max_rank=max_lora_rank,
+            min_dim=min_lora_dim,
+        )
+        if rel_sigma1_cap is not None:
+            rel_val = float(rel_sigma1_cap)
+            caps = _load_w0_sigma1_caps(
+                w0_sigma1_path=str(w0_sigma1_path),
+                pairs=pairs,
+                rel_sigma1_cap=rel_val,
+            )
+            mode_desc = f"rel={rel_val:.4f} * sigma1(W_0) ({w0_sigma1_path})"
+        else:
+            assert abs_sigma1_cap is not None
+            cap_val = float(abs_sigma1_cap)
+            caps = [cap_val] * len(pairs)
+            mode_desc = f"abs={cap_val:.4f}"
+
+        self._lora_pairs: list[tuple[torch.Tensor, torch.Tensor, float]] = [
+            (p_a, p_b, cap) for (p_a, p_b), cap in zip(pairs, caps, strict=True)
+        ]
+        self.last_cap_stats: dict[str, float | int] = {
+            "step": 0,
+            "capped_count": 0,
+            "total_pairs": len(self._lora_pairs),
+            "max_ratio_before": 0.0,
+            "min_gamma": 1.0,
+        }
+        logger.info(
+            "AdamWSpectralCapLoraB initialized: matched %d (lora_A, lora_B) pairs "
+            "(lora_alpha=%.1f, cap=%s, min_cap=%.4f, max_cap=%.4f, damp_exp_avg=%s).",
+            len(self._lora_pairs),
+            self._lora_alpha,
+            mode_desc,
+            min(caps),
+            max(caps),
+            self._damp_exp_avg,
+        )
+
+    @property
+    def num_lora_pairs(self) -> int:
+        return len(self._lora_pairs)
+
+    @property
+    def spectral_caps(self) -> list[float]:
+        return [cap for _, _, cap in self._lora_pairs]
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = super().step(closure)
+        self._step_count += 1
+
+        capped_count = 0
+        max_ratio = 0.0
+        min_gamma = 1.0
+
+        for p_a, p_b, cap in self._lora_pairs:
+            scale = self._lora_alpha / float(p_a.shape[0])
+            s1 = compute_lora_spectral_norm(p_a, p_b, scale)
+            ratio = s1 / cap
+            if ratio > max_ratio:
+                max_ratio = ratio
+            if s1 > cap:
+                gamma = cap / max(s1, _NORM_EPS)
+                p_b.mul_(gamma)
+                if self._damp_exp_avg:
+                    st_b = self.state.get(p_b)
+                    if st_b is not None and "exp_avg" in st_b:
+                        st_b["exp_avg"].mul_(gamma)
+                capped_count += 1
+                if gamma < min_gamma:
+                    min_gamma = gamma
+
+        self.last_cap_stats = {
+            "step": self._step_count,
+            "capped_count": capped_count,
+            "total_pairs": len(self._lora_pairs),
+            "max_ratio_before": max_ratio,
+            "min_gamma": min_gamma,
+        }
+        first_activation = capped_count > 0 and not self._ever_capped
+        if first_activation:
+            self._ever_capped = True
+        if first_activation or (self._step_count % self._log_every == 0):
+            logger.info(
+                "AdamWSpectralCapLoraB step=%d: capped=%d/%d max_sigma1_ratio=%.3f min_gamma=%.4f",
+                self._step_count,
+                capped_count,
+                len(self._lora_pairs),
+                max_ratio,
+                min_gamma,
+            )
 
         return loss
