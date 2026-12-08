@@ -915,3 +915,57 @@ def test_adamw_spectral_cap_matches_real_peft_qwen3_order(
         min_lora_dim=16,
     )
     assert opt.num_lora_pairs == N_LAYERS * len(EXPECTED_TARGETS)
+
+
+def test_init_lora_geora_preserves_function_and_matches_eqs(
+    run_entrypoint: Callable[..., DictConfig],
+    tiny_model_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify GeoRA Eqs. 1-8: nonzero (A_Geo, B_Geo), exact W_res + (alpha/r) B A == W, frozen lm_head."""
+    from peft import PeftModel
+
+    res_dir = tmp_path / "geora_base"
+    adapter_dir = tmp_path / "geora_adapter"
+    cfg = run_entrypoint(
+        init_lora,
+        "lora.init_mode=geora",
+        "+lora.geora_rho=0.2",
+        f"+lora.geora_base_model_dir={res_dir}",
+        f"lora.init_adapter_dir={adapter_dir}",
+    )
+    assert AdapterPaths(root=adapter_dir).is_complete()
+    assert (res_dir / "config.json").is_file()
+
+    orig_model = transformers.AutoModelForCausalLM.from_pretrained(tiny_model_dir)
+    res_model = transformers.AutoModelForCausalLM.from_pretrained(res_dir)
+    peft_model = PeftModel.from_pretrained(res_model, adapter_dir)
+
+    # 1. lm_head and embed_tokens remain bitwise untouched
+    torch.testing.assert_close(orig_model.lm_head.weight, res_model.lm_head.weight)
+    torch.testing.assert_close(
+        orig_model.model.embed_tokens.weight, res_model.model.embed_tokens.weight
+    )
+
+    # 2. Function-preserving initialization: logits(W_res + (alpha/r) B_Geo A_Geo) == logits(W)
+    inp = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    orig_model.eval()
+    peft_model.eval()
+    with torch.no_grad():
+        logits_orig = orig_model(input_ids=inp).logits
+        logits_geora = peft_model(input_ids=inp).logits
+    torch.testing.assert_close(logits_geora, logits_orig, atol=1e-4, rtol=1e-4)
+
+    # 3. Both A_Geo and B_Geo are nonzero and W_res actually differs from W_0
+    tensors = _lora_tensors(adapter_dir)
+    a_norms = [float(np.linalg.norm(v)) for k, v in tensors.items() if "lora_A" in k]
+    b_norms = [float(np.linalg.norm(v)) for k, v in tensors.items() if "lora_B" in k]
+    assert len(a_norms) == N_LAYERS * len(EXPECTED_TARGETS)
+    assert min(a_norms) > 1e-4
+    assert min(b_norms) > 1e-4
+    assert not torch.allclose(
+        orig_model.model.layers[0].mlp.down_proj.weight,
+        res_model.model.layers[0].mlp.down_proj.weight,
+    )
+    assert read_json(AdapterPaths(root=adapter_dir).init_meta_file)["init_mode"] == "geora"
+    assert float(cfg.lora.geora_rho) == pytest.approx(0.2)

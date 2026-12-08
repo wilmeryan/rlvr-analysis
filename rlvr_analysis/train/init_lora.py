@@ -5,13 +5,14 @@ Why this is mandatory:
 2. Post 3 (cross-seed ΔW Gram matrices) requires identical `A_0` across RL rollout seeds.
 3. Explicitly excludes `lm_head` so `W_U` stays frozen for Post 2 logit-lens readouts.
 
-Supported `lora.init_mode` modes (both enforce `B_0 = 0`, so `ΔW_0 = 0` at Step 0):
-- `kaiming` (default): PEFT Kaiming-uniform `A_0`, optionally scaled by `lora.a0_scale` (e.g. `0.1`
-  to attenuate Kaiming random-projection carrier noise by `100×` in variance while keeping identical
-  seed direction).
-- `pglora`: Step-0 Dr. GRPO policy-gradient SVD `A_0` (`LoRA-GA`-lite), setting `A_0` rows to the
+Supported `lora.init_mode` modes:
+- `kaiming` (default, `B_0 = 0`): PEFT Kaiming-uniform `A_0`, optionally scaled by `lora.a0_scale`.
+- `pglora` (`B_0 = 0`): Step-0 Dr. GRPO policy-gradient SVD `A_0`, setting `A_0` rows to the
   top-`r` right singular vectors of a single Step-0 Dr. GRPO batch gradient `∇_W L_GRPO` scaled to
-  matched row norm `a0_scale * sqrt(1/3)` (`B_0 = 0`, base weights untouched).
+  matched row norm `a0_scale * sqrt(1/3)` (base weights untouched).
+- `geora` (`arXiv:2601.09361v4`, Eqs. 1–8): data-free `W_0`-masking SVD (`W_Geo = W * (M_Spec | M_Euc)`
+  at sparsity `rho=0.2`), setting `A_0 = Sigma^{1/2} V^T`, `B_0 = U Sigma^{1/2}`, and saving the frozen
+  residual base model `W_res = W - (alpha/r) B_0 A_0` to `lora.geora_base_model_dir`.
 """
 
 from __future__ import annotations
@@ -309,6 +310,108 @@ def compute_step0_pg_svd_rows(
     return svd_rows
 
 
+def _exact_abs_quantile(tensor: Any, q: float) -> Any:
+    """Exact quantile of `|tensor|` using `kthvalue` (avoids `torch.quantile`'s 2^24 size cap)."""
+    import torch
+
+    flat = tensor.abs().reshape(-1)
+    k = max(1, min(int(flat.numel()), math.ceil(q * flat.numel())))
+    return torch.kthvalue(flat, k).values
+
+
+def compute_geora_init(
+    *,
+    hf_model_path: str,
+    target_modules: list[str],
+    rank: int,
+    alpha: int,
+    rho: float,
+    residual_base_out_dir: Path,
+) -> dict[tuple[int, str], tuple[Any, Any]]:
+    """Compute exact GeoRA (`arXiv:2601.09361v4`, Eqs. 1–8) `(A_Geo, B_Geo)` and save `W_res`."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if not (0.0 < rho < 1.0):
+        raise ValueError(f"GeoRA sparsity ratio rho must be in (0, 1), got {rho}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    # Adapters are serialized in bfloat16; quantize (A_Geo, B_Geo) before subtracting from W
+    # so W_res + (alpha / r) B_Geo A_Geo == W holds without BF16 rounding drift.
+    adapter_dtype = torch.bfloat16
+
+    logger.info(
+        "Computing GeoRA init (r=%d, alpha=%d, rho=%.3f) from %s -> residual base %s",
+        rank,
+        alpha,
+        rho,
+        hf_model_path,
+        residual_base_out_dir,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(hf_model_path)
+    model = AutoModelForCausalLM.from_pretrained(hf_model_path, torch_dtype=load_dtype)
+
+    target_set = set(target_modules)
+    scale = float(alpha) / float(rank)
+    geora_factors: dict[tuple[int, str], tuple[Any, Any]] = {}
+
+    with torch.no_grad():
+        for name, mod in model.named_modules():
+            layer, leaf = _layer_and_module(name)
+            if not (layer >= 0 and leaf in target_set and hasattr(mod, "weight")):
+                continue
+            orig_dtype = mod.weight.dtype
+            w_f32 = mod.weight.detach().to(device=device, dtype=torch.float32)
+            min_dim = min(int(w_f32.shape[0]), int(w_f32.shape[1]))
+            if rank > min_dim:
+                raise ValueError(f"Requested rank={rank} exceeds {name} min_dim={min_dim}.")
+
+            # Eq. (6): spectral prior M_Spec on bottom rho-fraction of |W_hat_r|
+            u, s, vh = torch.linalg.svd(w_f32, full_matrices=False)
+            w_hat_r = (u[:, :rank] * s[:rank]) @ vh[:rank, :]
+            tau_spec = _exact_abs_quantile(w_hat_r, rho)
+            m_spec = w_hat_r.abs() <= tau_spec
+
+            # Eq. (7): Euclidean prior M_Euc on bottom rho-fraction of |W|
+            tau_euc = _exact_abs_quantile(w_f32, rho)
+            m_euc = w_f32.abs() <= tau_euc
+
+            # Eq. (8): union geometry-constrained matrix W_Geo
+            w_geo = torch.where(m_spec | m_euc, w_f32, torch.zeros_like(w_f32))
+
+            # Eqs. (1)-(3): top-r SVD of W_Geo -> symmetric A_Geo, B_Geo
+            u_g, s_g, vh_g = torch.linalg.svd(w_geo, full_matrices=False)
+            sqrt_s = s_g[:rank].clamp_min(0.0).sqrt()
+            a_geo = (sqrt_s.unsqueeze(1) * vh_g[:rank, :]).to(dtype=adapter_dtype)
+            b_geo = (u_g[:, :rank] * sqrt_s.unsqueeze(0)).to(dtype=adapter_dtype)
+
+            # Eq. (4): function-preserving frozen residual W_res = W - (alpha / r) B_Geo A_Geo
+            delta_w = scale * (b_geo.float() @ a_geo.float())
+            w_res = (w_f32 - delta_w).to(device="cpu", dtype=orig_dtype)
+            mod.weight.data.copy_(w_res)
+
+            geora_factors[(layer, leaf)] = (a_geo.cpu(), b_geo.cpu())
+
+    if not geora_factors:
+        raise ValueError(f"No target modules {target_modules} matched in {hf_model_path}.")
+
+    residual_base_out_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(residual_base_out_dir, safe_serialization=True)
+    tokenizer.save_pretrained(residual_base_out_dir)
+    logger.info(
+        "Saved GeoRA residual base checkpoint (%d adapted layers) -> %s",
+        len(geora_factors),
+        residual_base_out_dir,
+    )
+
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return geora_factors
+
+
 @hydra.main(version_base=None, config_path=str(CONFIGS_DIR), config_name=HYDRA_CONFIG_NAME)
 def main(cfg: DictConfig) -> None:
     EnvSettings().apply_runtime_env(create_cache_dirs=True)
@@ -326,11 +429,19 @@ def main(cfg: DictConfig) -> None:
 
     out_dir = Path(str(cfg.lora.init_adapter_dir))
     adapter = AdapterPaths(root=out_dir)
-    if adapter.has_weights():
+    geora_base_opt = optional_path(cfg.lora.get("geora_base_model_dir"))
+    geora_ready = init_mode is not LoraInitMode.GEORA or (
+        geora_base_opt is not None and (geora_base_opt / "config.json").is_file()
+    )
+    if adapter.has_weights() and geora_ready:
         logger.info("Step-0 adapter already exists at %s; skipping overwrite.", out_dir)
         return
 
     pg_rows: dict[tuple[int, str], Any] | None = None
+    geora_factors: dict[tuple[int, str], tuple[Any, Any]] | None = None
+    geora_rho: float | None = None
+    geora_base_dir: Path | None = None
+
     if init_mode is LoraInitMode.PGLORA:
         rollouts_opt = optional_path(cfg.lora.get("pg_rollouts_file"))
         if rollouts_opt is None:
@@ -348,6 +459,21 @@ def main(cfg: DictConfig) -> None:
             max_seq_len=max_seq,
             template=str(cfg.task.template),
             init_seed=int(cfg.lora.init_seed),
+        )
+    elif init_mode is LoraInitMode.GEORA:
+        geora_rho = float(cfg.lora.get("geora_rho", 0.2))
+        geora_base_dir = optional_path(cfg.lora.get("geora_base_model_dir"))
+        if geora_base_dir is None:
+            raise ValueError(
+                "lora.init_mode=geora requires setting lora.geora_base_model_dir for W_res."
+            )
+        geora_factors = compute_geora_init(
+            hf_model_path=str(cfg.model.hf_path),
+            target_modules=target_modules,
+            rank=int(cfg.lora.rank),
+            alpha=int(cfg.lora.alpha),
+            rho=geora_rho,
+            residual_base_out_dir=geora_base_dir,
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -381,7 +507,14 @@ def main(cfg: DictConfig) -> None:
             module.lora_A[PEFT_DEFAULT_ADAPTER].to_empty(device="cpu")
             module.lora_B[PEFT_DEFAULT_ADAPTER].to_empty(device="cpu")
             module.reset_lora_parameters(PEFT_DEFAULT_ADAPTER, init_lora_weights=True)
-            if pg_rows is not None:
+            if geora_factors is not None:
+                key = _layer_and_module(name)
+                if key not in geora_factors:
+                    raise KeyError(f"Missing GeoRA (A, B) factor for module '{name}' ({key}).")
+                a_geo, b_geo = geora_factors[key]
+                module.lora_A[PEFT_DEFAULT_ADAPTER].weight.data.copy_(a_geo)
+                module.lora_B[PEFT_DEFAULT_ADAPTER].weight.data.copy_(b_geo)
+            elif pg_rows is not None:
                 key = _layer_and_module(name)
                 if key not in pg_rows:
                     raise KeyError(f"Missing Step-0 PG-SVD row for module '{name}' ({key}).")
@@ -404,6 +537,10 @@ def main(cfg: DictConfig) -> None:
         extra_meta["init_mode"] = init_mode.value
     if a0_scale != 1.0:
         extra_meta["a0_scale"] = a0_scale
+    if geora_rho is not None:
+        extra_meta["geora_rho"] = geora_rho
+    if geora_base_dir is not None:
+        extra_meta["geora_base_model_dir"] = str(geora_base_dir)
 
     meta = InitAdapterMeta(
         model=str(cfg.model.hf_path),

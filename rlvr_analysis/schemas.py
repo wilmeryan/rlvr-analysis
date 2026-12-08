@@ -222,6 +222,8 @@ class InitAdapterMeta(SparseRecord):
     target_modules: list[str]
     init_mode: str | None = None
     a0_scale: Rounded6 | None = None
+    geora_rho: Rounded6 | None = None
+    geora_base_model_dir: str | None = None
 
 
 class LoraModuleStats(Record):

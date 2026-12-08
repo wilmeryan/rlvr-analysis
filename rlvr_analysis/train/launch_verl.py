@@ -27,6 +27,7 @@ from rlvr_analysis.config import (
     RunPaths,
     WorkspacePaths,
     get_logger,
+    optional_path,
     sync_hf_artifacts,
 )
 from rlvr_analysis.constants import (
@@ -366,8 +367,11 @@ def build_verl_command(
 
     paths = RunPaths.coerce(run_dir)
     settings = env_settings or EnvSettings()
+    geora_base_dir = optional_path(cfg.lora.get("geora_base_model_dir"))
     effective_model_path = (
-        str(model_path_override) if model_path_override is not None else str(cfg.model.hf_path)
+        str(model_path_override)
+        if model_path_override is not None
+        else (str(geora_base_dir) if geora_base_dir is not None else str(cfg.model.hf_path))
     )
 
     is_full_ft = int(cfg.lora.rank) == 0
@@ -747,8 +751,13 @@ def main(cfg: DictConfig) -> None:
         paths.done_file.write_text(DONE_MARKER_TEXT, encoding=TEXT_ENCODING)
         return
 
+    geora_base_dir = optional_path(cfg.lora.get("geora_base_model_dir"))
+    if geora_base_dir is not None and not geora_base_dir.is_dir():
+        raise FileNotFoundError(
+            f"Missing GeoRA residual base model at {geora_base_dir}. Run `rlvr init-lora` first."
+        )
     view_dir = prepare_verl_model_dir(
-        hf_path=str(cfg.model.hf_path),
+        hf_path=str(geora_base_dir) if geora_base_dir is not None else str(cfg.model.hf_path),
         template=PromptTemplate(cfg.task.template),
         view_root=ws.model_views_dir,
     )

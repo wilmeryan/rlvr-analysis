@@ -522,3 +522,22 @@ def test_post2_speccap_preset_forwards_custom_optimizer(compose_cfg, tmp_path) -
     )
     with pytest.raises(ValueError, match="mutually exclusive"):
         build_verl_command(cfg_both, tmp_path / "both")
+
+
+def test_post2_geora_preset_routes_residual_base_model(compose_cfg, tmp_path) -> None:
+    """`post2_kk_r32_geora` preserves Qwen3-8B-Base source contract and routes W_res to verl."""
+    cfg = compose_cfg("+exp=post2_kk_r32_geora")
+    assert str(cfg.lora.init_mode) == "geora"
+    assert float(cfg.lora.geora_rho) == pytest.approx(0.2)
+    assert cfg.lora.geora_base_model_dir == "artifacts/geora_base_models/qwen3_8b_base_r32_rho0p2"
+    assert cfg.lora.init_adapter_dir == "artifacts/init_adapters/r32_geora_rho0p2_seed42"
+    assert float(cfg.algo.lr) == pytest.approx(1e-4)
+
+    cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
+    assert (
+        "actor_rollout_ref.model.path=artifacts/geora_base_models/qwen3_8b_base_r32_rho0p2" in cmd
+    )
+    assert (
+        "actor_rollout_ref.model.lora_adapter_path=artifacts/init_adapters/r32_geora_rho0p2_seed42"
+        in cmd
+    )

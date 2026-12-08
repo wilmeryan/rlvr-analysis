@@ -77,6 +77,7 @@ class LoraMaskKind(StrEnumBase):
 class LoraInitMode(StrEnumBase):
     KAIMING = "kaiming"
     PGLORA = "pglora"
+    GEORA = "geora"
 
 
 class LoraADecayMode(StrEnumBase):
@@ -444,6 +445,7 @@ HF_SYNC_IGNORE_PATTERNS: Final[tuple[str, ...]] = (
     f"**/{VERL_GLOBAL_STEP_PREFIX}*/**",
     "**/rollouts_train/*.jsonl",
     "**/model_views/**",
+    "**/geora_base_models/**",
     "**/model-*.safetensors",
     "**/model.safetensors",
     "**/optim*",
