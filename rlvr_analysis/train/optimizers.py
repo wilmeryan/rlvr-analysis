@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -435,3 +436,106 @@ class AdamWSpectralCapLoraB(torch.optim.AdamW):
             )
 
         return loss
+
+
+class AdamWReverseLoraPlus(torch.optim.AdamW):
+    """Analytic Reverse-`LoRA+` optimizer for gradient-aligned `1.0x PG-LoRA`.
+
+    Under aligned `1.0x` Step-0 initialization (`A_0` from Step-0 PG-SVD), forward-pass `A_0 x`
+    loses Kaiming's `sqrt(r / d_model)` random-projection suppression (~12x on Qwen3-8B r=32).
+    Two analytic `lora_B` scaling modes are supported:
+      - `adamw_fullft` (default): `lr_B = lr_A * sqrt(r * d_in) / d_model`, where `d_model = min(d_in)`.
+        Matches Full-FT AdamW's `||Delta_W||_F ~ sqrt(d_out * d_in)` balance identically across all
+        7 Transformer projections (`sqrt(d_out)` cancels across GQA `k/v`, square `q/o`, wide
+        `gate/up`, and tall `down_proj`) while cancelling the `sqrt(d_model / r)` alignment gain.
+      - `sgd_din`: `lr_B = lr_A * sqrt(r / d_in)` (SGD-derived rule; under AdamW this under-drives
+        `down_proj` by `d_in / d_model = 3x` relative to `up_proj`).
+    Pure native AdamW step with zero per-step overhead.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
+        lr: float = 1e-4,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        amsgrad: bool = False,
+        *,
+        b_lr_mult: float = 1.0,
+        shape_mode: str = "adamw_fullft",
+        max_lora_rank: int = _DEFAULT_MAX_LORA_RANK,
+        min_lora_dim: int = _DEFAULT_MIN_LORA_IN_DIM,
+        **kwargs: Any,
+    ) -> None:
+        if float(b_lr_mult) <= 0.0:
+            raise ValueError(f"b_lr_mult must be positive, got {b_lr_mult}")
+        if shape_mode not in {"adamw_fullft", "sgd_din"}:
+            raise ValueError(
+                f"Unsupported shape_mode={shape_mode!r}; expected 'adamw_fullft' or 'sgd_din'."
+            )
+        super().__init__(
+            params,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            amsgrad=amsgrad,
+            **kwargs,
+        )
+        pairs = _pair_lora_ab_params(
+            self.param_groups,
+            max_rank=max_lora_rank,
+            min_dim=min_lora_dim,
+        )
+        d_model = min(int(p_a.shape[1]) for p_a, _ in pairs)
+        b_ratio_by_id: dict[int, tuple[int, int, float]] = {}
+        for p_a, p_b in pairs:
+            rank = int(p_a.shape[0])
+            d_in = int(p_a.shape[1])
+            if shape_mode == "adamw_fullft":
+                scale = float(b_lr_mult) * math.sqrt(float(rank * d_in)) / float(d_model)
+            else:
+                scale = float(b_lr_mult) * math.sqrt(float(rank) / float(d_in))
+            b_ratio_by_id[id(p_b)] = (rank, d_in, scale)
+
+        rebuilt_groups: list[dict[str, Any]] = []
+        bucket_summary: dict[tuple[int, int], tuple[int, float]] = {}
+        for group in self.param_groups:
+            base_lr = float(group["lr"])
+            base_meta = {k: v for k, v in group.items() if k != "params"}
+            other_params: list[torch.Tensor] = []
+            b_buckets: dict[tuple[int, int, float], list[torch.Tensor]] = {}
+            for p in group["params"]:
+                info = b_ratio_by_id.get(id(p))
+                if info is None:
+                    other_params.append(p)
+                else:
+                    b_buckets.setdefault(info, []).append(p)
+            if other_params:
+                rebuilt_groups.append({**base_meta, "params": other_params, "lr": base_lr})
+            for (rank, d_in, scale), b_params in sorted(b_buckets.items()):
+                lr_b = base_lr * scale
+                rebuilt_groups.append({**base_meta, "params": b_params, "lr": lr_b})
+                prev_cnt, _ = bucket_summary.get((rank, d_in), (0, lr_b))
+                bucket_summary[(rank, d_in)] = (prev_cnt + len(b_params), lr_b)
+
+        self.param_groups = rebuilt_groups
+        self.num_lora_pairs = len(pairs)
+        self.shape_mode = shape_mode
+        self.d_model = d_model
+        self.b_lr_buckets = bucket_summary
+        bucket_desc = ", ".join(
+            f"(r={r}, d_in={d}): {cnt} params @ lr_B={lr_b:.2e}"
+            for (r, d), (cnt, lr_b) in sorted(bucket_summary.items())
+        )
+        logger.info(
+            "AdamWReverseLoraPlus initialized: matched %d (lora_A, lora_B) pairs "
+            "(mode=%s, d_model=%d, lr_A=%.2e, b_lr_mult=%.2f, buckets=[%s]).",
+            len(pairs),
+            shape_mode,
+            d_model,
+            float(lr),
+            float(b_lr_mult),
+            bucket_desc,
+        )

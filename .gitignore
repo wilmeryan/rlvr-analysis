@@ -2,6 +2,7 @@
 .env
 EXPERIMENTS.md
 experiments/
+.agents/
 
 # Runtime outputs, checkpoints, datasets & Hydra default dirs
 runs/

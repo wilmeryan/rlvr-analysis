@@ -99,10 +99,6 @@ _CONTAINER_THREAD_ENV_DEFAULTS: dict[str, str] = {
 # either be consumed by `_build_algo_verl_overrides` or documented here.
 UNFORWARDED_ALGO_KEYS: dict[str, str] = {
     "name": "Internal Hydra preset selector (validated by assert_dr_grpo_invariants).",
-    "lr_scheduler": (
-        "verl defaults to constant + lr_warmup_steps; verl's optimizer config does not accept "
-        "HuggingFace's 'constant_with_warmup' string."
-    ),
 }
 
 
@@ -307,14 +303,48 @@ def _build_algo_verl_overrides(algo_cfg: Any, *, lora_alpha: float = 32.0) -> di
         "actor_rollout_ref.rollout.top_p": algo_cfg.top_p,
         "actor_rollout_ref.rollout.calculate_log_probs": algo_cfg.calculate_log_probs,
     }
+    lr_scheduler_raw = str(algo_cfg.lr_scheduler).strip().lower()
+    min_lr_ratio = float(algo_cfg.min_lr_ratio)
+    if lr_scheduler_raw in {"constant", "constant_with_warmup"}:
+        pass
+    elif lr_scheduler_raw in {"cosine", "cosine_with_warmup"}:
+        if not (0.0 <= min_lr_ratio <= 1.0):
+            raise ValueError(f"algo.min_lr_ratio must be in [0, 1], got {min_lr_ratio}")
+        overrides["actor_rollout_ref.actor.optim.lr_scheduler_type"] = "cosine"
+        overrides["actor_rollout_ref.actor.optim.min_lr_ratio"] = min_lr_ratio
+    else:
+        raise ValueError(
+            f"Unsupported algo.lr_scheduler={algo_cfg.lr_scheduler!r}; "
+            "expected 'constant_with_warmup' or 'cosine'."
+        )
     path_decay_rel_norm = algo_cfg.lora_a_path_decay_rel_norm
     decay_mode = LoraADecayMode(algo_cfg.lora_a_path_decay_mode)
     spectral_cap_rel = algo_cfg.lora_b_spectral_cap_rel
     spectral_cap_w0_path = algo_cfg.lora_b_spectral_cap_w0_path
-
-    if path_decay_rel_norm is not None and spectral_cap_rel is not None:
+    reverse_lora_plus = bool(algo_cfg.reverse_lora_plus)
+    reverse_lora_plus_mode = str(algo_cfg.reverse_lora_plus_mode)
+    reverse_lora_plus_b_lr_mult = float(algo_cfg.reverse_lora_plus_b_lr_mult)
+    if reverse_lora_plus_b_lr_mult <= 0.0:
         raise ValueError(
-            "algo.lora_a_path_decay_rel_norm and algo.lora_b_spectral_cap_rel are mutually exclusive."
+            f"algo.reverse_lora_plus_b_lr_mult must be positive, got {reverse_lora_plus_b_lr_mult}"
+        )
+    if reverse_lora_plus_mode not in {"adamw_fullft", "sgd_din"}:
+        raise ValueError(
+            f"Unsupported algo.reverse_lora_plus_mode={reverse_lora_plus_mode!r}; "
+            "expected 'adamw_fullft' or 'sgd_din'."
+        )
+
+    active_custom_opts = sum(
+        [
+            path_decay_rel_norm is not None,
+            spectral_cap_rel is not None,
+            reverse_lora_plus,
+        ]
+    )
+    if active_custom_opts > 1:
+        raise ValueError(
+            "algo.lora_a_path_decay_rel_norm, algo.lora_b_spectral_cap_rel, and "
+            "algo.reverse_lora_plus are mutually exclusive."
         )
 
     if path_decay_rel_norm is not None:
@@ -352,6 +382,19 @@ def _build_algo_verl_overrides(algo_cfg: Any, *, lora_alpha: float = 32.0) -> di
             spectral_cap_w0_path
         )
         # Keep LoRA weights as unflattened 2D tensors so AdamWSpectralCapLoraB sees exact (A, B) pairs.
+        overrides["actor_rollout_ref.actor.fsdp_config.use_orig_params"] = True
+
+    if reverse_lora_plus:
+        overrides["actor_rollout_ref.actor.optim.optimizer_impl"] = "rlvr_analysis.train.optimizers"
+        overrides["actor_rollout_ref.actor.optim.optimizer"] = "AdamWReverseLoraPlus"
+        overrides["+actor_rollout_ref.actor.optim.override_optimizer_config.shape_mode"] = (
+            reverse_lora_plus_mode
+        )
+        if reverse_lora_plus_b_lr_mult != 1.0:
+            overrides["+actor_rollout_ref.actor.optim.override_optimizer_config.b_lr_mult"] = (
+                reverse_lora_plus_b_lr_mult
+            )
+        # Keep LoRA weights as unflattened 2D tensors so AdamWReverseLoraPlus sees exact (r, d_in).
         overrides["actor_rollout_ref.actor.fsdp_config.use_orig_params"] = True
     return overrides
 
@@ -447,6 +490,10 @@ def build_verl_command(
         "trainer.project_name": wandb_project,
         "trainer.experiment_name": cfg.exp_name,
     }
+    if str(cfg.algo.lr_scheduler).strip().lower() in {"cosine", "cosine_with_warmup"}:
+        verl_overrides["actor_rollout_ref.actor.optim.total_training_steps"] = int(
+            cfg.task.total_steps
+        )
     ray_num_cpus = cfg.infra.get("ray_num_cpus")
     if ray_num_cpus is not None:
         verl_overrides["ray_kwargs.ray_init.num_cpus"] = int(ray_num_cpus)

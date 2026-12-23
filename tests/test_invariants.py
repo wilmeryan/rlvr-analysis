@@ -541,3 +541,24 @@ def test_post2_geora_preset_routes_residual_base_model(compose_cfg, tmp_path) ->
         "actor_rollout_ref.model.lora_adapter_path=artifacts/init_adapters/r32_geora_rho0p2_seed42"
         in cmd
     )
+
+
+def test_reverse_lora_plus_forwards_custom_optimizer(compose_cfg, tmp_path) -> None:
+    """`algo.reverse_lora_plus=true` wires AdamWReverseLoraPlus + shape_mode + use_orig_params."""
+    cfg = compose_cfg(
+        "+exp=post2_kk_r32_pglora0p1",
+        "lora.a0_scale=1.0",
+        "algo.reverse_lora_plus=true",
+    )
+    cmd, _ = build_verl_command(cfg, tmp_path / cfg.exp_name)
+    assert "actor_rollout_ref.actor.optim.optimizer_impl=rlvr_analysis.train.optimizers" in cmd
+    assert "actor_rollout_ref.actor.optim.optimizer=AdamWReverseLoraPlus" in cmd
+    assert "+actor_rollout_ref.actor.optim.override_optimizer_config.shape_mode=adamw_fullft" in cmd
+    assert "actor_rollout_ref.actor.fsdp_config.use_orig_params=True" in cmd
+
+    cfg_conflict = compose_cfg(
+        "+exp=post2_kk_r32_speccap",
+        "algo.reverse_lora_plus=true",
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        build_verl_command(cfg_conflict, tmp_path / "conflict")

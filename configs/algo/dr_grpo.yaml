@@ -23,6 +23,7 @@ weight_decay: 0.0
 grad_clip: 1.0
 warmup_steps: 10
 lr_scheduler: constant_with_warmup
+min_lr_ratio: 0.0
 # Optional path-length-gated lora_A decay (`c_rel` in exp(-||delta|| / (c_rel * ||a_0||))); null = standard AdamW.
 lora_a_path_decay_rel_norm: null
 # Decay target mode when lora_a_path_decay_rel_norm is set: `full` (whole row) or `a0_only` (only Step-0 A_0 scaffolding).
@@ -31,3 +32,9 @@ lora_a_path_decay_mode: full
 lora_b_spectral_cap_rel: null
 # Path to per-layer base-model sigma_1(W_0) JSON (required when lora_b_spectral_cap_rel is set).
 lora_b_spectral_cap_w0_path: null
+# Optional analytic Reverse-LoRA+ scaling for aligned 1.0x PG-LoRA.
+reverse_lora_plus: false
+# Reverse-LoRA+ shape mode: `adamw_fullft` (lr_B = lr_A * sqrt(r * d_in) / d_model) or `sgd_din` (lr_A * sqrt(r / d_in)).
+reverse_lora_plus_mode: adamw_fullft
+# Optional scalar multiplier on lora_B LR in AdamWReverseLoraPlus (default 1.0).
+reverse_lora_plus_b_lr_mult: 1.0

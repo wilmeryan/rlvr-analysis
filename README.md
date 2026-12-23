@@ -9,7 +9,15 @@
 
 An experimental research harness for studying **RLVR (Reinforcement Learning with Verifiable Rewards)**, **LLM post-training**, and **LoRA dynamics** using rented **Vast.ai** GPUs.
 
-The repo is built to run controlled, reproducible LoRA post-training experiments on base language models and capture checkpoints, rollouts, and weight telemetry along the way—so behavioral evaluation and white-box interpretability analyses can be run offline against saved artifacts. Live experiment runs are tracked on [Weights & Biases](https://forge.coreweave.com/wandb/wilmer/rlvr-analysis/workspace?nw=nwuserwilmer). *(Work in progress—research write-ups to follow.)*
+The repo is built to run controlled, reproducible LoRA post-training experiments on base language models and capture checkpoints, rollouts, and weight telemetry along the way—so behavioral evaluation and white-box interpretability analyses can be run offline against saved artifacts. Live experiment runs are tracked on [Weights & Biases](https://forge.coreweave.com/wandb/wilmer/rlvr-analysis/workspace?nw=nwuserwilmer).
+
+## Write-Ups
+
+- **[How LoRA's Random Init Shapes Learning and Collapse in GRPO](https://wilmeryan.com/blog/lora-init-grpo)** — Splitting trained LoRA adapters into $BA_0 + B\Delta A$ on `Qwen/Qwen3-8B-Base` shows how random $A_0$ hides what GRPO learns, how a near-constant mean-input ($\bar{x}$) offset carries both reasoning and late collapse, and how Step-0 gradient initialization with a smaller step on $B$ holds through 500 steps.
+
+| $BA_0$ vs. $B\Delta A$ Test-Time Surgery | Mean-Input ($\bar{x}$) Offset & Rescue | 500-Step PG-LoRA vs. Matched Kaiming |
+| :---: | :---: | :---: |
+| ![BA0 vs BΔA Surgery](docs/figures/fig1_surgery.png) | ![Mean-Input Offset & Rescue](docs/figures/fig2_fullft_alignment.png) | ![500-Step PG-LoRA vs Matched Kaiming](docs/figures/fig7_long_horizon_500.png) |
 
 ## What It's For
 
