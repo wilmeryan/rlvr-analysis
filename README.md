@@ -13,7 +13,13 @@ The repo is built to run controlled, reproducible LoRA post-training experiments
 
 ## Write-Ups
 
-- **[How LoRA's Random Init Shapes Learning and Collapse in GRPO](https://wilmeryan.com/blog/lora-init-grpo)** — Splitting trained LoRA adapters into $BA_0 + B\Delta A$ on `Qwen/Qwen3-8B-Base` shows how random $A_0$ hides what GRPO learns, how a near-constant mean-input ($\bar{x}$) offset carries both reasoning and late collapse, and how Step-0 gradient initialization with a smaller step on $B$ holds through 500 steps.
+- **[When LoRA's Random Init and Average Input Show Up in Continual Learning](https://wilmeryan.com/blog/lora-init-continual-learning)** ([code & scripts](studies/lora-init-continual-learning/)) — Subtracting random $A_0$ from Base Labs' 20 sequential Talkie-13B adapters reveals 12x to 26x chance overlap in $\Delta A$, shows the average input $\bar{x}$ carries twice the output energy of $B A_0$ and recovers 29.9% of lost log-prob on its own (86.2% with 64 old-fact input directions), and tests training-time projection across Qwen3-4B, Llama-3.1-8B, and the 15-task O-LoRA benchmark.
+
+| Full $A$ vs. $\Delta A$ Subspace Overlap (Talkie-13B) | Qwen3-4B 5-Seed Retention Across Baselines |
+| :---: | :---: |
+| ![Full A vs ΔA Subspace Overlap](docs/figures/fig1_a0_dilution_heatmap.png) | ![Qwen3-4B Retention Baselines](docs/figures/fig3_qwen3_retention_4090.png) |
+
+- **[How LoRA's Random Init Shapes Learning and Collapse in GRPO](https://wilmeryan.com/blog/lora-init-grpo)** ([code & scripts](studies/lora-init-grpo/)) — Splitting trained LoRA adapters into $BA_0 + B\Delta A$ on `Qwen/Qwen3-8B-Base` shows how random $A_0$ hides what GRPO learns, how a near-constant mean-input ($\bar{x}$) offset carries both reasoning and late collapse, and how Step-0 gradient initialization with a smaller step on $B$ holds through 500 steps.
 
 | $BA_0$ vs. $B\Delta A$ Test-Time Surgery | Mean-Input ($\bar{x}$) Offset & Rescue | 500-Step PG-LoRA vs. Matched Kaiming |
 | :---: | :---: | :---: |
