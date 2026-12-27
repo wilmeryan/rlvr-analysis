@@ -84,6 +84,7 @@ def main() -> None:
         fontweight="bold",
         color=INK,
     )
+    (ROOT / "figures").mkdir(exist_ok=True)
     for ext in ("png", "svg"):
         fig.savefig(
             ROOT / "figures" / f"fig3_qwen3_retention_4090.{ext}",

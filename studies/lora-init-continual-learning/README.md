@@ -15,24 +15,38 @@ Code, synthetic fact dataset, and plotting scripts for [When LoRA's Random Init 
 | `train_qwen3_init_ablation.py` | **Section 3 (Sidenote & frozen-$A_0$ control):** Single-$\bar{x}$ (GSM prompts) projection check and frozen random $A_0$ control on Qwen3-4B and Llama-3.1-8B |
 | `train_long_seq_15.py` | **Sections 1 & 3:** Public 15-task O-LoRA benchmark (`down_proj` $A$ vs. $\Delta A$ overlap, plus forgetting vs. immediate-accuracy tradeoff under old-input projection) |
 | `make_blog_figures.py` | Generates Figure 1 (`fig1_a0_dilution_heatmap`) from `talkie_audit_v2_results.json` |
-| `make_fig3_4090.py` | Generates Figure 2 (`fig3_qwen3_retention_4090`) from the RTX 4090 5-seed result JSONs |
+| `make_fig3_4090.py` | Generates Figure 2 (`fig3_qwen3_retention_4090`) from `qwen3_olora_results.json`, `rerun_a.json`, and `rerun_b.json` |
+| `talkie_audit_v2_results.json` | Saved Talkie-13B overlap, $\bar{x}$ energy decomposition, and FP32 edit results (Table 1 & Figure 1) |
+| `qwen3_olora_results.json`, `rerun_a.json`, `rerun_b.json` | Saved single-machine RTX 4090 5-seed Qwen3-4B results (Figure 2) |
 
 ## Quick Usage
 
-Install the repo with GPU dependencies (`uv sync --extra gpu`), then run individual scripts from this directory:
+### 1. Reproduce figures from saved JSONs (CPU-only)
+
+```bash
+cd studies/lora-init-continual-learning
+uv run python make_fig3_4090.py
+```
+
+### 2. Re-run GPU experiments
+
+Install GPU dependencies (`uv sync --extra gpu`), then run from `studies/lora-init-continual-learning/`:
 
 ```bash
 # 1. Talkie-13B overlap, x_bar energy decomposition, and FP32 surgical edits
-uv run python talkie_audit_v2.py
+#    (pass the directory containing Base Labs' released Talkie-13B adapters & seeds)
+uv run python talkie_audit_v2.py --adapters <path-to-talkie-adapters> --output talkie_audit_v2_results.json
 
-# 2. Qwen3-4B sequential plain LoRA, O-LoRA, and projection baselines (5 seeds)
-uv run python train_qwen3_olora.py
-uv run python train_qwen3_rerun_arms.py
+# 2. Qwen3-4B sequential plain LoRA & 7-projection O-LoRA (5 seeds)
+uv run python train_qwen3_olora.py --facts qwen3_facts_v2.json --output qwen3_olora_results.json
 
-# 3. 15-task O-LoRA benchmark
-uv run python train_long_seq_15.py
+# 3. Qwen3-4B training-time projection baselines (5 seeds)
+uv run python train_qwen3_rerun_arms.py --facts qwen3_facts_v2.json --arms proj_random_k16 full_a_proj_k16 --output rerun_a.json
+uv run python train_qwen3_rerun_arms.py --facts qwen3_facts_v2.json --arms da_olora_k16 proj_inputs_k16 --output rerun_b.json
 
-# 4. Regenerate Figure 1 and Figure 2
-uv run python make_blog_figures.py
-uv run python make_fig3_4090.py
+# 4. Frozen random A_0 control (pass --model meta-llama/Llama-3.1-8B for Llama)
+uv run python train_qwen3_init_ablation.py --facts qwen3_facts_v2.json --output qwen3_init_ablation_results.json
+
+# 5. Public 15-task O-LoRA benchmark
+uv run python train_long_seq_15.py --benchmark-dir <path-to-olora-benchmark> --output long_seq_15_results.json
 ```

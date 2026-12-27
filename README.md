@@ -7,7 +7,7 @@
 [![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
 [![Weights & Biases](https://img.shields.io/badge/Weights_%26_Biases-Experiments-FFBE00?logo=weightsandbiases&logoColor=black)](https://forge.coreweave.com/wandb/wilmer/rlvr-analysis/workspace?nw=nwuserwilmer)
 
-An experimental research harness for studying **RLVR (Reinforcement Learning with Verifiable Rewards)**, **LLM post-training**, and **LoRA dynamics** using rented **Vast.ai** GPUs.
+An experimental research harness for studying **RLVR (Reinforcement Learning with Verifiable Rewards)**, **continual learning**, **LLM post-training**, and **LoRA dynamics** using rented **Vast.ai** GPUs.
 
 The repo is built to run controlled, reproducible LoRA post-training experiments on base language models and capture checkpoints, rollouts, and weight telemetry along the way—so behavioral evaluation and white-box interpretability analyses can be run offline against saved artifacts. Live experiment runs are tracked on [Weights & Biases](https://forge.coreweave.com/wandb/wilmer/rlvr-analysis/workspace?nw=nwuserwilmer).
 
@@ -21,9 +21,9 @@ The repo is built to run controlled, reproducible LoRA post-training experiments
 
 - **[How LoRA's Random Init Shapes Learning and Collapse in GRPO](https://wilmeryan.com/blog/lora-init-grpo)** ([code & scripts](studies/lora-init-grpo/)) — Splitting trained LoRA adapters into $BA_0 + B\Delta A$ on `Qwen/Qwen3-8B-Base` shows how random $A_0$ hides what GRPO learns, how a near-constant mean-input ($\bar{x}$) offset carries both reasoning and late collapse, and how Step-0 gradient initialization with a smaller step on $B$ holds through 500 steps.
 
-| $BA_0$ vs. $B\Delta A$ Test-Time Surgery | Mean-Input ($\bar{x}$) Offset & Rescue | 500-Step PG-LoRA vs. Matched Kaiming |
+| $BA_0$ vs. $B\Delta A$ Test-Time Surgery | $\Delta A$ vs. Full-FT Alignment | 500-Step PG-LoRA vs. Matched Kaiming |
 | :---: | :---: | :---: |
-| ![BA0 vs BΔA Surgery](docs/figures/fig1_surgery.png) | ![Mean-Input Offset & Rescue](docs/figures/fig2_fullft_alignment.png) | ![500-Step PG-LoRA vs Matched Kaiming](docs/figures/fig7_long_horizon_500.png) |
+| ![BA0 vs BΔA Surgery](docs/figures/fig1_surgery.png) | ![ΔA vs Full-FT Alignment](docs/figures/fig2_fullft_alignment.png) | ![500-Step PG-LoRA vs Matched Kaiming](docs/figures/fig7_long_horizon_500.png) |
 
 ## What It's For
 
@@ -97,6 +97,9 @@ rlvr_analysis/
   autopsy/        # Offline rollout diffing and LoRA checkpoint trajectory analysis
   plots/          # Figure generation scripts
 scripts/          # Vast.ai bootstrap (`setup_vast.sh`) and thin shell wrappers
+studies/          # Self-contained scripts, datasets, and result JSONs for published write-ups
+  lora-init-grpo/                # Surgery, x_bar bias, PG-LoRA flip, and figure scripts (Post 1)
+  lora-init-continual-learning/  # Talkie-13B audit, Qwen3-4B / 15-task runs, and figures (Post 2)
 tests/            # CPU test suite (config invariants, verifiers, IO, Vast ops, tiny-model train)
 ```
 
