@@ -1,10 +1,21 @@
 # How LoRA's Random Init Shapes Learning and Collapse in GRPO
 
-Code and analysis scripts for [How LoRA's Random Init Shapes Learning and Collapse in GRPO](https://wilmeryan.com/blog/lora-init-grpo).
+Code, configs, and analysis scripts for **[How LoRA's Random Init Shapes Learning and Collapse in GRPO](https://wilmeryan.com/blog/lora-init-grpo)** (`Qwen/Qwen3-8B-Base`, KL-free Dr. GRPO on MATH and Knights & Knaves).
+
+| $BA_0$ vs. $B\Delta A$ Test-Time Surgery | $\Delta A$ vs. Full-FT Alignment | 500-Step PG-LoRA vs. Matched Kaiming |
+| :---: | :---: | :---: |
+| ![BA0 vs BΔA Surgery](../../docs/figures/fig1_surgery.png) | ![ΔA vs Full-FT Alignment](../../docs/figures/fig2_fullft_alignment.png) | ![500-Step PG-LoRA vs Matched Kaiming](../../docs/figures/fig7_long_horizon_500.png) |
+
+## Key Findings
+
+- **Tiny $\Delta A$ carries the skill on K&K:** Even with >99% of $\|A\|_F^2$ still in random $A_0$ at $r=1$ (>90% at $r=32$), evaluating $B \Delta A$ alone keeps **84.4%** on K&K while $B A_0$ alone drops to 64.2%.
+- **$\Delta A$ builds a bias from the average layer input $\bar{x}$:** Adding just that $\bar{x}$ direction on top of $B A_0$ lifts $r=1$ accuracy from 64.2% to **85.5%**.
+- **Removing $\bar{x}$ reverses most of late collapse:** When KL-free K&K runs crash to 6.3% ($r=1$) and 15.5% ($r=32$), deleting the $\bar{x}$ direction from $\Delta A$ without retraining restores 79.2% and 81.8%.
+- **Step-0 PG-LoRA + decoupled $\eta_B$ holds through 500 steps:** Initializing $A_0$ from a Step-0 policy gradient and decoupling $\eta_B$ keeps K&K accuracy at **92.5%** test (97.3% at 4096 tokens) through Step 500.
 
 ## Training & Configs
 
-All Dr. GRPO RLVR training runs use the main `rlvr` CLI and Hydra configs at the repo root:
+All Dr. GRPO RLVR training runs use the main `rlvr` CLI and Hydra configs at the repo root (`../../configs/exp/`):
 
 - **Core runs (`Qwen/Qwen3-8B-Base`, `r=1` and `r=32` on MATH and K&K):**
   - `configs/exp/post1_kk_r1.yaml`, `configs/exp/post1_kk_r32.yaml`

@@ -1,6 +1,16 @@
 # When LoRA's Random Init and Average Input Show Up in Continual Learning
 
-Code, synthetic fact dataset, and plotting scripts for [When LoRA's Random Init and Average Input Show Up in Continual Learning](https://wilmeryan.com/blog/lora-init-continual-learning).
+Code, synthetic fact dataset, saved JSON results, and plotting scripts for **[When LoRA's Random Init and Average Input Show Up in Continual Learning](https://wilmeryan.com/blog/lora-init-continual-learning)** — following up on Base Labs' continual-learning posts and [Qwen3-4B paper](https://arxiv.org/abs/2607.11020v3).
+
+| Full $A$ vs. $\Delta A$ Subspace Overlap (Talkie-13B) | Qwen3-4B 5-Seed Retention Across Baselines (RTX 4090) |
+| :---: | :---: |
+| ![Full A vs ΔA Subspace Overlap](../../docs/figures/fig1_a0_dilution_heatmap.png) | ![Qwen3-4B Retention Baselines](../../docs/figures/fig3_qwen3_retention_4090.png) |
+
+## Key Findings
+
+- **Random $A_0$ hides shared subspaces in $\Delta A$:** Across Base Labs' 20 Talkie-13B adapters (late MLPs), full-$A$ overlap sits at chance (`0.0025`), while subtracting $A_0$ raises overlap to **26x chance** within a topic and **12x chance** across unrelated topics.
+- **$\bar{x}$ drives interference, and broader prompt subspaces drive more:** On earlier-fact prompts, the rank-1 $\bar{x}$ piece of $\Delta A$ carries **46.7%** of $\|\Delta W x\|_2^2$ vs. 22.5% for $B A_0$. Projecting $\bar{x}$ out of a competing Talkie-13B write recovers 29.9% of lost log-probability (vs. 0.2% random), while projecting 64 old-fact input directions recovers **86.2%** (flipping 4 of 10 rankings).
+- **Training-time input projection is noisy and model-dependent:** Blocking the top 16 old-fact input directions averages **72.0%** on Qwen3-4B (vs. 58.9% plain/random, 5 seeds on one RTX 4090), barely moves Llama-3.1-8B (61.8% vs. 58.9%, 3 seeds), and trades forgetting for immediate accuracy on the 15-task O-LoRA benchmark (+0.35 pp final). Simply freezing random $A_0$ keeps **84.8%** on Qwen3-4B and 81.4% on Llama-3.1-8B.
 
 ## File Map
 
